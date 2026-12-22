@@ -8,3 +8,4 @@ config.py
 luna.log
 *.pyc
 .env
+.venv/
