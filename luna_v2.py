@@ -33,12 +33,21 @@ from pathlib import Path
 import pyjokes
 import requests
 import speech_recognition as sr
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPalette
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
-    QInputDialog, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton, QScrollArea,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
+    QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
+)
+# Import live2d_stage before piper/onnxruntime to avoid a Linux C++ symbol
+# conflict where onnxruntime loaded first causes live2d DetectVersion std::bad_alloc.
+from live2d_stage import (
+    LIVE2D_MODELS_DIR,
+    Live2DCharacterStage,
+    compute_rms_envelope,
+    discover_live2d_models,
+    ensure_starter_model,
 )
 from piper import PiperVoice
 from piper.download_voices import download_voice
@@ -117,6 +126,16 @@ HOME_CITY = _saved_settings.get("home_city") or HOME_CITY
 PIPER_VOICE_NAME = _saved_settings.get("piper_voice") or PIPER_VOICE_NAME
 USER_NAME = _saved_settings.get("user_name") or USER_NAME
 THEME_NAME = _saved_settings.get("theme") or THEME_NAME
+LIVE2D_MODEL_PATH = _saved_settings.get("live2d_model") or ""
+LIVE2D_EYE_TRACKING = bool(_saved_settings.get("live2d_eye_tracking", True))
+LIVE2D_IDLE_ACTIVITIES = bool(_saved_settings.get("live2d_idle_activities", True))
+LIVE2D_LIP_SYNC = bool(_saved_settings.get("live2d_lip_sync", True))
+LIVE2D_VISIBLE = bool(_saved_settings.get("live2d_visible", True))
+LIVE2D_BACKDROP = bool(_saved_settings.get("live2d_backdrop", True))
+LIVE2D_COMPACT = bool(_saved_settings.get("live2d_compact", False))
+NAV_COLLAPSED = bool(_saved_settings.get("nav_collapsed", False))
+CHAT_COLLAPSED = bool(_saved_settings.get("chat_collapsed", False))
+CHAT_WIDTH = max(360, min(900, int(_saved_settings.get("chat_width", 480))))
 
 FACE_MODEL = "sface"  # bumped if the recognizer model ever changes, to invalidate old face DBs
 FACES_MODELS_DIR = "models"
@@ -187,6 +206,8 @@ LUNA_QUOTES = [
 def apply_settings(new_values: dict) -> None:
     """Persists Settings-page edits and updates the live in-memory config."""
     global GEMINI_API_KEY, WEATHER_API_KEY, HOME_CITY, USER_NAME, THEME_NAME, PIPER_VOICE_NAME
+    global LIVE2D_MODEL_PATH, LIVE2D_EYE_TRACKING, LIVE2D_IDLE_ACTIVITIES, LIVE2D_LIP_SYNC, LIVE2D_VISIBLE, LIVE2D_BACKDROP, LIVE2D_COMPACT
+    global NAV_COLLAPSED, CHAT_COLLAPSED, CHAT_WIDTH
     for key, value in new_values.items():
         if key == "gemini_api_key":
             GEMINI_API_KEY = value
@@ -200,6 +221,26 @@ def apply_settings(new_values: dict) -> None:
             THEME_NAME = value
         elif key == "piper_voice":
             PIPER_VOICE_NAME = value
+        elif key == "live2d_model":
+            LIVE2D_MODEL_PATH = value
+        elif key == "live2d_eye_tracking":
+            LIVE2D_EYE_TRACKING = bool(value)
+        elif key == "live2d_idle_activities":
+            LIVE2D_IDLE_ACTIVITIES = bool(value)
+        elif key == "live2d_lip_sync":
+            LIVE2D_LIP_SYNC = bool(value)
+        elif key == "live2d_visible":
+            LIVE2D_VISIBLE = bool(value)
+        elif key == "live2d_backdrop":
+            LIVE2D_BACKDROP = bool(value)
+        elif key == "live2d_compact":
+            LIVE2D_COMPACT = bool(value)
+        elif key == "nav_collapsed":
+            NAV_COLLAPSED = bool(value)
+        elif key == "chat_collapsed":
+            CHAT_COLLAPSED = bool(value)
+        elif key == "chat_width":
+            CHAT_WIDTH = max(360, min(900, int(value)))
     merged = load_json(SETTINGS_PATH, {})
     merged.update(new_values)
     save_json(SETTINGS_PATH, merged)
@@ -459,18 +500,16 @@ _load_face_db()
 # ------------------------------------------------------------
 UI_FONT_FAMILIES = ["Segoe UI", "Noto Sans", "DejaVu Sans", "Arial"]
 BODY_PX = 13
-BUBBLE_MAX_WIDTH = 420
+BUBBLE_MAX_WIDTH = 340
 CHAT_VIEW_LIMIT = 500
 
 NAV_ITEMS = [
-    ("home", "🏠  Home"),
-    ("chat", "💬  Chat"),
-    ("voice", "🎙  Voice"),
-    ("memories", "🧠  Memories"),
-    ("settings", "⚙  Settings"),
+    ("home", "🏠", "Home"),
+    ("chat", "💬", "Chat"),
+    ("voice", "🎙", "Voice"),
+    ("memories", "🧠", "Memories"),
+    ("settings", "⚙", "Settings"),
 ]
-PORTRAIT_FILES = ("luna_portrait.png", "luna_portrait.jpg", "miss_luna.jpeg", "miss_luna.jpg", "miss_luna.png")
-BANNER_FILES = ("luna_banner.png", "luna_banner.jpg") + PORTRAIT_FILES
 
 
 def build_stylesheet(accent: str, accent2: str) -> str:
@@ -491,8 +530,21 @@ def build_stylesheet(accent: str, accent2: str) -> str:
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 
     #sidebar {{ background: {PANEL_BG}; }}
+    #rail {{ background: {PANEL_BG}; border-right: 1px solid {PANEL_BORDER}; }}
+    #edgeStrip {{ background: {PANEL_BG}; border-left: 1px solid {PANEL_BORDER}; }}
+    QSplitter::handle {{ background: transparent; width: 6px; }}
+    QSplitter::handle:hover {{ background: {accent}; border-radius: 3px; }}
+    QPushButton#collapseBtn {{ background: {PANEL_BG2}; border-radius: 8px; padding: 4px 8px; font-size: 12px; color: {TEXT_MUTED}; }}
+    QPushButton#collapseBtn:hover {{ background: {accent}; color: #ffffff; }}
+    #topBar {{ background: {PANEL_BG}; border: 1px solid {PANEL_BORDER}; border-radius: 14px; }}
+    #pill {{ background: {PANEL_BG2}; border-radius: 10px; padding: 3px 10px; font-size: 11px; color: {TEXT_LIGHT}; }}
+    #statCard {{ background: {PANEL_BG2}; border: 1px solid {PANEL_BORDER}; border-radius: 14px; }}
+    #statCard:hover {{ border-color: {accent}; }}
+    #stagePanel {{ background: {PANEL_BG}; border: 2px solid {PANEL_BORDER}; border-radius: 20px; }}
+    #stageBubble {{ background: rgba(22, 22, 52, 230); border: 1px solid {accent}; border-radius: 12px; padding: 8px 12px; font-size: 12px; color: {TEXT_LIGHT}; }}
     #divider {{ background: {PANEL_BORDER}; border: none; min-height: 1px; max-height: 1px; }}
-    #hero {{ background: {PANEL_BG}; border: 2px solid {PANEL_BORDER}; border-radius: 22px; }}
+    #vDivider {{ background: {PANEL_BORDER}; border: none; min-width: 1px; max-width: 1px; }}
+    #hero {{ background: {PANEL_BG}; border: 1px solid {PANEL_BORDER}; border-radius: 20px; }}
     #panel {{ background: {PANEL_BG}; border: 1px solid {PANEL_BORDER}; border-radius: 16px; }}
     #inner {{ background: {PANEL_BG2}; border-radius: 12px; }}
     #previewPanel {{ background: {PANEL_BG2}; border-radius: 16px; }}
@@ -513,9 +565,9 @@ def build_stylesheet(accent: str, accent2: str) -> str:
 
     #bubbleUser, #bubbleLuna, #bubbleSystem, #bubbleError {{ border-radius: 14px; padding: 8px 12px; }}
     #bubbleUser {{ background: {accent}; color: #ffffff; }}
-    #bubbleLuna {{ background: {PANEL_BG2}; }}
-    #bubbleSystem {{ background: {PANEL_BG2}; color: #ffd76a; }}
-    #bubbleError {{ background: {PANEL_BG2}; color: #ff6b6b; }}
+    #bubbleLuna {{ background: #1e1e44; border: 1px solid {PANEL_BORDER}; }}
+    #bubbleSystem {{ background: #1e1e44; color: #ffd76a; border: 1px solid {PANEL_BORDER}; }}
+    #bubbleError {{ background: #261428; color: #ff6b6b; border: 1px solid #5a2238; }}
 
     QPushButton {{ background: {PANEL_BG2}; border: none; border-radius: 10px; padding: 8px 16px; }}
     QPushButton:hover {{ background: {PANEL_BORDER}; }}
@@ -526,8 +578,13 @@ def build_stylesheet(accent: str, accent2: str) -> str:
     QPushButton#nav {{ background: transparent; text-align: left; padding: 11px 14px; }}
     QPushButton#nav:hover {{ background: {PANEL_BORDER}; }}
     QPushButton#nav:checked {{ background: {accent}; color: #ffffff; }}
+    QPushButton#railNav {{ background: transparent; border-radius: 12px; padding: 9px 4px; font-size: 11px; color: {TEXT_MUTED}; }}
+    QPushButton#railNav:hover {{ background: {PANEL_BORDER}; color: {TEXT_LIGHT}; }}
+    QPushButton#railNav:checked {{ background: {accent}; color: #ffffff; font-weight: bold; }}
+    QPushButton#railPower {{ background: {PANEL_BG2}; border-radius: 9px; padding: 6px 0; font-size: 12px; }}
+    QPushButton#railPower:hover {{ background: {PANEL_BORDER}; }}
     QPushButton#chip {{ border-radius: 16px; padding: 6px 14px; font-size: 12px; }}
-    QPushButton#qa {{ border-radius: 14px; padding: 8px; font-size: 12px; }}
+    QPushButton#qa {{ border-radius: 12px; padding: 8px 14px; font-size: 12px; }}
     QPushButton#qa:checked {{ background: {accent}; color: #ffffff; }}
     QPushButton#appBtn {{ text-align: left; padding: 9px 14px; }}
     QPushButton#roundBtn {{ border-radius: 21px; padding: 0; font-size: 15px; }}
@@ -558,15 +615,6 @@ def build_stylesheet(accent: str, accent2: str) -> str:
     """
 
 
-def _blend_hex(hex_a: str, hex_b: str, t: float) -> str:
-    """Blends hex_a into hex_b by fraction t (0-1) — used to fake a
-    semi-transparent, theme-colored border."""
-    a = tuple(int(hex_a[i:i + 2], 16) for i in (1, 3, 5))
-    b = tuple(int(hex_b[i:i + 2], 16) for i in (1, 3, 5))
-    blended = tuple(int(a[i] * t + b[i] * (1 - t)) for i in range(3))
-    return "#{:02x}{:02x}{:02x}".format(*blended)
-
-
 def _discard(widget: QWidget) -> None:
     """Removes a widget right away (hidden + unparented) and frees it once Qt is idle."""
     widget.hide()
@@ -582,68 +630,6 @@ def _clear_layout(layout) -> None:
             _discard(widget)
         elif item.layout() is not None:
             _clear_layout(item.layout())
-
-
-def _load_pixmap(names):
-    """First existing image from ./assets matching one of `names`, or None."""
-    path = next((p for p in (os.path.join("assets", n) for n in names) if os.path.exists(p)), None)
-    if path is None:
-        return None
-    pixmap = QPixmap(path)
-    return None if pixmap.isNull() else pixmap
-
-
-def _draw_cover(p: QPainter, target: QRectF, pixmap: QPixmap) -> None:
-    """Draws `pixmap` scaled to fill `target`, cropping the overflow evenly."""
-    iw, ih = pixmap.width(), pixmap.height()
-    scale = max(target.width() / iw, target.height() / ih)
-    sw, sh = target.width() / scale, target.height() / scale
-    p.drawPixmap(target, pixmap, QRectF((iw - sw) / 2, (ih - sh) / 2, sw, sh))
-
-
-def _paint_banner_placeholder(p: QPainter, rect: QRectF) -> None:
-    p.fillRect(rect, QColor(18, 14, 42))
-    cx, cy = rect.x() + rect.width() * 0.24, rect.y() + rect.height() * 0.5
-    r = rect.height() * 0.32
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(95, 55, 160))
-    p.drawEllipse(QPointF(cx, cy), r, r)
-    p.setBrush(QColor(18, 14, 42))
-    p.drawEllipse(QRectF(cx - r + 18, cy - r - 10, 2 * r - 52, 2 * r + 2))
-    rng = random.Random(42)  # fixed seed so the star field doesn't jump around on repaint
-    p.setBrush(QColor(210, 200, 255, 160))
-    for _ in range(18):
-        x = rect.x() + rng.uniform(rect.width() * 0.4, rect.width() * 0.98)
-        y = rect.y() + rng.uniform(rect.height() * 0.06, rect.height() * 0.94)
-        s = rng.uniform(1.2, 2.6)
-        p.drawEllipse(QPointF(x, y), s, s)
-
-
-def make_avatar_pixmap(size: int) -> QPixmap:
-    """Circular portrait (or a painted placeholder), rendered at 2x for crispness."""
-    out = QPixmap(size * 2, size * 2)
-    out.setDevicePixelRatio(2)
-    out.fill(Qt.GlobalColor.transparent)
-    p = QPainter(out)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    clip = QPainterPath()
-    clip.addEllipse(0, 0, size, size)
-    p.setClipPath(clip)
-    target = QRectF(0, 0, size, size)
-    portrait = _load_pixmap(PORTRAIT_FILES)
-    if portrait is not None:
-        _draw_cover(p, target, portrait)
-    else:
-        p.fillRect(target, QColor(20, 12, 46))
-        c, r = size / 2, size * 0.32
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(95, 55, 160))
-        p.drawEllipse(QPointF(c, c), r, r)
-        p.setBrush(QColor(20, 12, 46))
-        p.drawEllipse(QRectF(c - r + 10, c - r - 6, 2 * r - 32, 2 * r + 2))
-    p.end()
-    return out
 
 
 class ClickableRow(QWidget):
@@ -664,56 +650,6 @@ class ClickableRow(QWidget):
     def mousePressEvent(self, event):
         self.clicked.emit()
         super().mousePressEvent(event)
-
-
-class BannerWidget(QWidget):
-    """Home banner: portrait (or painted placeholder) in a rounded, theme-colored
-    frame, with the assistant's mode indicator dot in the corner."""
-
-    def __init__(self, accent: str, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(220)
-        self._accent = accent
-        self._dot = QColor(mode_colors["idle"])
-        self._image = _load_pixmap(BANNER_FILES)
-
-    def set_accent(self, accent: str) -> None:
-        self._accent = accent
-        self.update()
-
-    def set_dot_color(self, color: str) -> None:
-        self._dot = QColor(color)
-        self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        outer = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(PANEL_BG2))
-        p.drawRoundedRect(outer, 20, 20)
-
-        # Inset so the frame's own border ring stays visible on every side.
-        inner = outer.adjusted(3, 3, -3, -3)
-        clip = QPainterPath()
-        clip.addRoundedRect(inner, 17, 17)
-        p.save()
-        p.setClipPath(clip)
-        if self._image is not None:
-            _draw_cover(p, inner, self._image)
-        else:
-            _paint_banner_placeholder(p, inner)
-        p.restore()
-
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(_blend_hex(self._accent, PANEL_BG2, 0.4)), 2))
-        p.drawRoundedRect(outer, 20, 20)
-
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(self._dot)
-        p.drawEllipse(QPointF(self.width() * 0.965 - 7, self.height() * 0.08 + 7), 7, 7)
-        p.end()
 
 
 class ChatView(QScrollArea):
@@ -824,6 +760,9 @@ class LunaApp(QMainWindow):
     sig_face = pyqtSignal(str)
     sig_voice_btn = pyqtSignal(bool)
     sig_voice_status = pyqtSignal(str)
+    sig_lip_sync = pyqtSignal(object, int)
+    sig_live2d_greet = pyqtSignal(str)
+    sig_live2d_model_ready = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -859,6 +798,9 @@ class LunaApp(QMainWindow):
         self.sig_face.connect(self._on_face)
         self.sig_voice_btn.connect(self._on_voice_btn)
         self.sig_voice_status.connect(self._on_voice_status)
+        self.sig_lip_sync.connect(self._on_lip_sync)
+        self.sig_live2d_greet.connect(self._on_live2d_greet)
+        self.sig_live2d_model_ready.connect(self._on_live2d_model_ready)
 
         self._show_page("home")
         self._rotate_quote()
@@ -899,6 +841,15 @@ class LunaApp(QMainWindow):
     def set_voice_chat_active(self, active):
         self._emit("sig_voice_btn", active)
 
+    def start_lip_sync(self, envelope, fps=30):
+        self._emit("sig_lip_sync", envelope, fps)
+
+    def stop_lip_sync(self):
+        self._emit("sig_lip_sync", None, 30)
+
+    def trigger_live2d_greet(self, name):
+        self._emit("sig_live2d_greet", name)
+
     # ---------------- signal slots (main thread) ----------------
     def _on_message(self, role, text):
         entry = {"role": role, "text": text, "ts": datetime.datetime.now().isoformat()}
@@ -907,13 +858,16 @@ class LunaApp(QMainWindow):
         self.home_chat_view.add_message(entry)
         self.chat_page_view.add_message(entry)
         self.update_overview()
+        if role == "luna" and hasattr(self, "live2d_stage"):
+            self.live2d_stage.show_speech_snippet(text)
 
     def _on_mode(self, mode):
         self.current_mode = mode
         color = mode_colors.get(mode, self.accent)
-        self.banner.set_dot_color(color)
         self.mode_status_label.setText(f"✦ {mode.capitalize()} ✦")
         self._style_mode_label(color)
+        if hasattr(self, "live2d_stage"):
+            self.live2d_stage.set_mode(mode)
 
     def _on_status(self, text):
         self.mode_status_label.setText(text)
@@ -927,10 +881,48 @@ class LunaApp(QMainWindow):
     def _on_voice_status(self, text):
         self.voice_status_label.setText(text)
 
+    def _on_lip_sync(self, envelope, fps):
+        if not hasattr(self, "live2d_stage"):
+            return
+        if envelope:
+            self.live2d_stage.start_lip_sync(envelope, fps)
+        else:
+            self.live2d_stage.stop_lip_sync()
+
+    def _on_live2d_greet(self, name):
+        if hasattr(self, "live2d_stage"):
+            self.live2d_stage.on_user_greeted(name)
+
+    def _on_live2d_model_ready(self, model_path):
+        if hasattr(self, "live2d_dl_btn"):
+            self.live2d_dl_btn.setEnabled(True)
+            self.live2d_dl_btn.setText("Download Starter (Mao)")
+        if not model_path:
+            self.append_message("error", "Failed to download the Mao Live2D starter model.")
+            return
+        apply_settings({"live2d_model": model_path})
+        self._refresh_live2d_model_combo(select_path=model_path)
+        self.live2d_stage.load_model(model_path)
+        self.append_message("system", "✨ Live2D starter model (Mao) is ready!")
+
     def _style_mode_label(self, color):
         self.mode_status_label.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: bold;")
 
     # ---------------- layout scaffolding ----------------
+    def _resolve_initial_live2d_model(self):
+        if LIVE2D_MODEL_PATH and os.path.exists(LIVE2D_MODEL_PATH):
+            return LIVE2D_MODEL_PATH
+        discovered = discover_live2d_models(LIVE2D_MODELS_DIR)
+        if LIVE2D_MODEL_PATH:
+            for item in discovered:
+                if item["name"] == LIVE2D_MODEL_PATH:
+                    return item["path"]
+        for preferred in ("luna", "mao"):
+            for item in discovered:
+                if item["name"].lower() == preferred:
+                    return item["path"]
+        return discovered[0]["path"] if discovered else None
+
     def _build_layout(self):
         central = QFrame()
         central.setObjectName("center")
@@ -938,13 +930,86 @@ class LunaApp(QMainWindow):
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self._build_left_sidebar())
-        root.addWidget(self._build_center(), 1)
-        root.addWidget(self._build_right_sidebar())
+
+        self._nav_collapsed = NAV_COLLAPSED
+        self._chat_collapsed = CHAT_COLLAPSED
+        self._saved_chat_width = CHAT_WIDTH
+
+        # Expandable Center Stage + Collapsible Left & Right Wings
+        self.left_sidebar = self._build_left_sidebar()
+        root.addWidget(self.left_sidebar)
+
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.setHandleWidth(6)
+
+        self.live2d_wrap = QWidget()
+        self.live2d_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        stage_lay = QVBoxLayout(self.live2d_wrap)
+        stage_lay.setContentsMargins(12, 16, 4, 16)
+        stage_lay.setSpacing(0)
+        self.live2d_stage = Live2DCharacterStage(
+            model_path=self._resolve_initial_live2d_model(),
+            accent=self.accent,
+            accent2=self.accent2,
+            eye_tracking=LIVE2D_EYE_TRACKING,
+            idle_activities=LIVE2D_IDLE_ACTIVITIES,
+            lip_sync=LIVE2D_LIP_SYNC,
+            backdrop_enabled=LIVE2D_BACKDROP,
+            compact=False,
+        )
+        self.live2d_stage.sig_backdrop_toggled.connect(self._on_live2d_backdrop_changed)
+        self.live2d_stage.sig_quick_send.connect(self._handle_quick_send)
+        self.live2d_stage.sig_quick_mic.connect(self._handle_mic)
+        self.live2d_stage.sig_quick_mute.connect(mute_luna)
+        stage_lay.addWidget(self.live2d_stage)
+        self.main_splitter.addWidget(self.live2d_wrap)
+
+        self.right_container = QWidget()
+        right_lay = QHBoxLayout(self.right_container)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(0)
+        self.right_workspace = self._build_center()
+        self.right_collapsed_strip = self._build_right_collapsed_strip()
+        right_lay.addWidget(self.right_workspace, 1)
+        right_lay.addWidget(self.right_collapsed_strip)
+        self.main_splitter.addWidget(self.right_container)
+
+        self.main_splitter.setStretchFactor(0, 1)
+        self.main_splitter.setStretchFactor(1, 0)
+        self.main_splitter.splitterMoved.connect(self._on_splitter_moved)
+        root.addWidget(self.main_splitter, 1)
+
+        self._set_nav_collapsed(self._nav_collapsed, persist=False)
+        self._set_chat_collapsed(self._chat_collapsed, persist=False)
+        QTimer.singleShot(0, self._apply_initial_splitter_sizes)
+
+    def _apply_initial_splitter_sizes(self):
+        total = max(900, self.main_splitter.width())
+        if self._chat_collapsed:
+            self.main_splitter.setSizes([max(420, total - 46), 46])
+        else:
+            cw = max(360, min(self._saved_chat_width, total - 480))
+            self.main_splitter.setSizes([max(480, total - cw), cw])
+
+    def _on_splitter_moved(self, _pos, _index):
+        if not self._chat_collapsed:
+            w = self.right_container.width()
+            if w >= 360:
+                self._saved_chat_width = w
+                apply_settings({"chat_width": w})
+
+    def _handle_quick_send(self, text):
+        text = (text or "").strip()
+        if not text:
+            return
+        self.append_message("user", text)
+        threading.Thread(target=process_command, args=(text.lower(),), daemon=True).start()
 
     def _apply_theme(self):
         QApplication.instance().setStyleSheet(build_stylesheet(self.accent, self.accent2))
-        self.banner.set_accent(self.accent)
+        if hasattr(self, "live2d_stage"):
+            self.live2d_stage.set_accent(self.accent, self.accent2)
         if self.current_mode == "idle":
             self._style_mode_label(self.accent)
 
@@ -964,53 +1029,297 @@ class LunaApp(QMainWindow):
         layout.addWidget(self._label(text, "h2"))
         layout.addSpacing(6)
 
-    # ---------------- left sidebar ----------------
+    # ---------------- collapsible left command sidebar ----------------
     def _build_left_sidebar(self):
         bar = QFrame()
-        bar.setObjectName("sidebar")
-        bar.setFixedWidth(260)
+        bar.setObjectName("rail")
+        bar.setFixedWidth(230)
         lay = QVBoxLayout(bar)
-        lay.setContentsMargins(22, 28, 22, 22)
-        lay.setSpacing(0)
+        self._nav_layout = lay
+        lay.setContentsMargins(14, 18, 14, 14)
+        lay.setSpacing(6)
 
-        lay.addWidget(self._label("☾ Luna", "brand"))
-        lay.addWidget(self._label("Your AI Assistant", "muted"))
-        lay.addSpacing(20)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self.brand_label = self._label("☾ Luna", "brand")
+        head.addWidget(self.brand_label, 1)
+        self.nav_collapse_btn = QPushButton("◀")
+        self.nav_collapse_btn.setObjectName("collapseBtn")
+        self.nav_collapse_btn.setFixedSize(30, 30)
+        self.nav_collapse_btn.setToolTip("Collapse / expand navigation sidebar")
+        self.nav_collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.nav_collapse_btn.clicked.connect(lambda: self._set_nav_collapsed(not self._nav_collapsed))
+        head.addWidget(self.nav_collapse_btn)
+        lay.addLayout(head)
+
+        self.brand_sub = self._label("Mystical Companion", "muted")
+        lay.addWidget(self.brand_sub)
+        lay.addSpacing(8)
 
         self.nav_buttons = {}
         group = QButtonGroup(self)
         group.setExclusive(True)
-        for key, label in NAV_ITEMS:
-            btn = QPushButton(label)
+        for key, icon, name in NAV_ITEMS:
+            btn = QPushButton(f"{icon}  {name}")
             btn.setObjectName("nav")
             btn.setCheckable(True)
+            btn.setToolTip(name)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, k=key: self._show_page(k))
             group.addButton(btn)
             lay.addWidget(btn)
-            lay.addSpacing(6)
             self.nav_buttons[key] = btn
 
-        lay.addSpacing(8)
-        divider = QFrame()
-        divider.setObjectName("divider")
-        lay.addWidget(divider)
+        self.nav_overview_box = QWidget()
+        ov_lay = QVBoxLayout(self.nav_overview_box)
+        ov_lay.setContentsMargins(0, 4, 0, 0)
+        ov_lay.setSpacing(4)
+        div_ov = QFrame()
+        div_ov.setObjectName("divider")
+        ov_lay.addWidget(div_ov)
+        self._section_header(ov_lay, "◈  Today's Overview")
+        self.overview_values = {}
+        for key, icon, name, handler in (
+            ("tasks", "✅", "Tasks", self.show_tasks_popup),
+            ("reminders", "🔔", "Reminders", self.show_reminders_popup),
+            ("messages", "💬", "Messages", lambda: self._show_page("chat")),
+            ("system", "⚙", "System", lambda: self._show_page("settings")),
+        ):
+            row = ClickableRow(icon, name)
+            row.clicked.connect(handler)
+            ov_lay.addWidget(row)
+            self.overview_values[key] = row.value
+        lay.addWidget(self.nav_overview_box)
+
+        lay.addSpacing(4)
+        div3 = QFrame()
+        div3.setObjectName("divider")
+        lay.addWidget(div3)
+        lay.addSpacing(6)
+
+        voice_btn = QPushButton("🎙  Voice Chat")
+        voice_btn.setObjectName("qa")
+        voice_btn.setCheckable(True)
+        voice_btn.setToolTip("Toggle hands-free voice chat")
+        voice_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        voice_btn.clicked.connect(self.qa_toggle_voice)
+        self.voice_chat_btn = voice_btn
+        lay.addWidget(voice_btn)
+
+        self.nav_extra_qa = QWidget()
+        qa_row = QHBoxLayout(self.nav_extra_qa)
+        qa_row.setContentsMargins(0, 0, 0, 0)
+        qa_row.setSpacing(6)
+        for label, handler in (
+            ("➕ Task", self.qa_create_task),
+            ("🗂 Apps", self.qa_open_apps),
+        ):
+            btn = QPushButton(label)
+            btn.setObjectName("qa")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(handler)
+            qa_row.addWidget(btn, 1)
+        lay.addWidget(self.nav_extra_qa)
+
         lay.addStretch(1)
 
-        center = Qt.AlignmentFlag.AlignCenter
-        self.quote_label = self._label("", "quote", wrap=True, align=center)
-        lay.addWidget(self.quote_label)
-        lay.addSpacing(4)
-        lay.addWidget(self._label("— Luna", "brandSig", align=center))
+        power_divider = QFrame()
+        power_divider.setObjectName("divider")
+        lay.addWidget(power_divider)
+        lay.addSpacing(6)
+
+        self.power_stack = QStackedWidget()
+        self.power_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        p_horiz = QWidget()
+        ph_lay = QHBoxLayout(p_horiz)
+        ph_lay.setContentsMargins(0, 0, 0, 0)
+        ph_lay.setSpacing(6)
+        p_vert = QWidget()
+        pv_lay = QVBoxLayout(p_vert)
+        pv_lay.setContentsMargins(0, 0, 0, 0)
+        pv_lay.setSpacing(4)
+        for icon, tip, action in (
+            ("⏻", "Shutdown", "shutdown"),
+            ("⟳", "Restart", "restart"),
+            ("☾", "Sleep", "sleep"),
+        ):
+            for parent_lay in (ph_lay, pv_lay):
+                pbtn = QPushButton(icon)
+                pbtn.setObjectName("railPower")
+                pbtn.setToolTip(tip)
+                pbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+                pbtn.clicked.connect(lambda _=False, a=action: self._confirm_power(a))
+                parent_lay.addWidget(pbtn, 1)
+        self.power_stack.addWidget(p_horiz)
+        self.power_stack.addWidget(p_vert)
+        lay.addWidget(self.power_stack)
         return bar
 
-    # ---------------- center column ----------------
+    def _set_nav_collapsed(self, collapsed: bool, persist: bool = True):
+        self._nav_collapsed = bool(collapsed)
+        if self._nav_collapsed:
+            self.left_sidebar.setFixedWidth(58)
+            self._nav_layout.setContentsMargins(8, 16, 8, 12)
+            self.nav_collapse_btn.setText("▶")
+            self.brand_label.hide()
+            self.brand_sub.hide()
+            self.nav_overview_box.hide()
+            self.nav_extra_qa.hide()
+            self.power_stack.setCurrentIndex(1)
+            self.power_stack.setFixedHeight(96)
+            for key, icon, _name in NAV_ITEMS:
+                self.nav_buttons[key].setText(icon)
+                self.nav_buttons[key].setStyleSheet("text-align: center; padding: 10px 0;")
+            self.voice_chat_btn.setText("🎙")
+            self.voice_chat_btn.setStyleSheet("padding: 8px 0;")
+        else:
+            self.left_sidebar.setFixedWidth(230)
+            self._nav_layout.setContentsMargins(14, 18, 14, 14)
+            self.nav_collapse_btn.setText("◀")
+            self.brand_label.show()
+            self.brand_sub.show()
+            self.nav_overview_box.show()
+            self.nav_extra_qa.show()
+            self.power_stack.setCurrentIndex(0)
+            self.power_stack.setFixedHeight(32)
+            for key, icon, name in NAV_ITEMS:
+                self.nav_buttons[key].setText(f"{icon}  {name}")
+                self.nav_buttons[key].setStyleSheet("")
+            self.voice_chat_btn.setText("🎙  Voice Chat")
+            self.voice_chat_btn.setStyleSheet("")
+        if persist:
+            apply_settings({"nav_collapsed": self._nav_collapsed})
+
+    # ---------------- collapsible right edge strip ----------------
+    def _build_right_collapsed_strip(self):
+        strip = QFrame()
+        strip.setObjectName("edgeStrip")
+        strip.setFixedWidth(46)
+        lay = QVBoxLayout(strip)
+        lay.setContentsMargins(6, 16, 6, 14)
+        lay.setSpacing(8)
+
+        expand_btn = QPushButton("◀")
+        expand_btn.setObjectName("collapseBtn")
+        expand_btn.setFixedSize(32, 32)
+        expand_btn.setToolTip("Expand chat & tools panel")
+        expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        expand_btn.clicked.connect(lambda: self._set_chat_collapsed(False))
+        lay.addWidget(expand_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        div = QFrame()
+        div.setObjectName("divider")
+        lay.addWidget(div)
+
+        for icon, tip, slot in (
+            ("💬", "Open Chat", lambda: (self._set_chat_collapsed(False), self._show_page("home"))),
+            ("🎙", "Speak to Luna", self._handle_mic),
+        ):
+            btn = QPushButton(icon)
+            btn.setObjectName("railPower")
+            btn.setFixedSize(32, 32)
+            btn.setToolTip(tip)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(slot)
+            lay.addWidget(btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        lay.addStretch(1)
+
+        cfg_btn = QPushButton("⚙")
+        cfg_btn.setObjectName("railPower")
+        cfg_btn.setFixedSize(32, 32)
+        cfg_btn.setToolTip("Open Settings")
+        cfg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cfg_btn.clicked.connect(lambda: (self._set_chat_collapsed(False), self._show_page("settings")))
+        lay.addWidget(cfg_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        return strip
+
+    def _set_chat_collapsed(self, collapsed: bool, persist: bool = True):
+        was_collapsed = getattr(self, "_chat_collapsed", False)
+        self._chat_collapsed = bool(collapsed)
+        total = max(900, self.main_splitter.width()) if hasattr(self, "main_splitter") else 1600
+        if self._chat_collapsed:
+            if not was_collapsed and self.right_container.width() >= 360:
+                self._saved_chat_width = self.right_container.width()
+            self.right_workspace.hide()
+            self.right_collapsed_strip.show()
+            self.right_container.setFixedWidth(46)
+            self.main_splitter.setSizes([max(420, total - 46), 46])
+            self.live2d_stage.set_mini_input_visible(True)
+        else:
+            self.right_collapsed_strip.hide()
+            self.right_workspace.show()
+            self.right_container.setMinimumWidth(360)
+            self.right_container.setMaximumWidth(960)
+            cw = max(360, min(self._saved_chat_width, total - 440))
+            self.main_splitter.setSizes([max(440, total - cw), cw])
+            self.live2d_stage.set_mini_input_visible(False)
+        if persist:
+            apply_settings({"chat_collapsed": self._chat_collapsed})
+
+    # ---------------- top status strip ----------------
+    def _build_top_bar(self):
+        bar = QFrame()
+        bar.setObjectName("topBar")
+        bar.setFixedHeight(44)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(14, 0, 8, 0)
+        lay.setSpacing(8)
+
+        self.mode_status_label = self._label("✦ Idle ✦")
+        self._style_mode_label(self.accent)
+        lay.addWidget(self.mode_status_label)
+        lay.addStretch(1)
+
+        self.info_labels = {}
+        cam_pill = QFrame()
+        cam_pill.setObjectName("pill")
+        cam_lay = QHBoxLayout(cam_pill)
+        cam_lay.setContentsMargins(8, 2, 8, 2)
+        cam_lay.setSpacing(4)
+        cam_lay.addWidget(self._label("👁", "tiny"))
+        cam_val = self._label("—", "tiny")
+        cam_lay.addWidget(cam_val)
+        self.info_labels["camera"] = cam_val
+        lay.addWidget(cam_pill)
+
+        time_pill = QFrame()
+        time_pill.setObjectName("pill")
+        time_lay = QHBoxLayout(time_pill)
+        time_lay.setContentsMargins(8, 2, 8, 2)
+        time_lay.setSpacing(5)
+        date_val = self._label("—", "tiny")
+        time_val = self._label("—", "infoValue")
+        time_lay.addWidget(date_val)
+        time_lay.addWidget(self._label("·", "tiny"))
+        time_lay.addWidget(time_val)
+        self.info_labels["date"] = date_val
+        self.info_labels["time"] = time_val
+        self._time_pill = time_pill
+        lay.addWidget(time_pill)
+
+        collapse_chat_btn = QPushButton("▶")
+        collapse_chat_btn.setObjectName("collapseBtn")
+        collapse_chat_btn.setFixedSize(30, 30)
+        collapse_chat_btn.setToolTip("Collapse chat for Full-Stage mode")
+        collapse_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        collapse_chat_btn.clicked.connect(lambda: self._set_chat_collapsed(True))
+        lay.addWidget(collapse_chat_btn)
+
+        # Keep mood/uptime QLabels backed for _tick_system_info (mood also mirrors onto stage badge)
+        self.info_labels["mood"] = QLabel("Calm ♡")
+        self.info_labels["uptime"] = QLabel("00:00:00")
+        return bar
+
+    # ---------------- right workspace column ----------------
     def _build_center(self):
         center = QFrame()
         center.setObjectName("center")
         lay = QVBoxLayout(center)
-        lay.setContentsMargins(18, 18, 18, 18)
+        lay.setContentsMargins(6, 16, 14, 16)
         lay.setSpacing(10)
+
+        lay.addWidget(self._build_top_bar())
 
         self.pages = QStackedWidget()
         self.page_index = {}
@@ -1027,56 +1336,47 @@ class LunaApp(QMainWindow):
         return center
 
     def _show_page(self, key):
+        if getattr(self, "_chat_collapsed", False) and key != "home":
+            self._set_chat_collapsed(False)
         self.pages.setCurrentIndex(self.page_index[key])
         self.nav_buttons[key].setChecked(True)
         self.current_page_key = key
         if key == "memories":
             self._render_memories()
 
-    # ---------------- Home page ----------------
+    # ---------------- Home page (compact chat wing beside wide Luna stage) ----------------
     def _build_home_page(self):
         hero = QFrame()
         hero.setObjectName("hero")
         lay = QVBoxLayout(hero)
-        lay.setContentsMargins(30, 26, 30, 18)
-        lay.setSpacing(0)
-        center = Qt.AlignmentFlag.AlignCenter
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(8)
 
-        self.banner = BannerWidget(self.accent)
-        lay.addWidget(self.banner)
-        lay.addSpacing(14)
+        greet_col = QVBoxLayout()
+        greet_col.setSpacing(2)
+        self.greeting_label = self._label(f"Hello {USER_NAME}…  ♡", "greeting")
+        greet_col.addWidget(self.greeting_label)
+        self.quote_label = self._label("", "quote", wrap=True)
+        greet_col.addWidget(self.quote_label)
+        lay.addLayout(greet_col)
 
-        self.greeting_label = self._label(f"Hello {USER_NAME}...  ♡", "greeting", align=center)
-        lay.addWidget(self.greeting_label)
-        lay.addSpacing(2)
-        lay.addWidget(self._label(
-            "I'm Luna, your AI assistant. What would you like to do today?", "muted", wrap=True, align=center,
-        ))
-        lay.addSpacing(6)
-        self.mode_status_label = self._label("✦ Idle ✦", align=center)
-        self._style_mode_label(self.accent)
-        lay.addWidget(self.mode_status_label)
-        lay.addSpacing(10)
-
+        # Full-height conversation stream
         preview = QFrame()
         preview.setObjectName("previewPanel")
         preview_lay = QVBoxLayout(preview)
-        preview_lay.setContentsMargins(10, 10, 10, 10)
-        self.home_chat_view = ChatView(limit=6)
+        preview_lay.setContentsMargins(8, 8, 8, 8)
+        self.home_chat_view = ChatView(limit=14)
         preview_lay.addWidget(self.home_chat_view)
         lay.addWidget(preview, 1)
-        lay.addSpacing(14)
 
-        chips = QHBoxLayout()
-        chips.setSpacing(10)
-        chips.addStretch(1)
-        for chip in ["💭 Explain something", "💻 Help with coding", "📅 Plan my day", "🎲 Tell me a story"]:
+        chips = QGridLayout()
+        chips.setSpacing(6)
+        for i, chip in enumerate(["💭 Explain something", "💻 Help with coding", "📅 Plan my day", "🎲 Tell me a story"]):
             btn = QPushButton(chip)
             btn.setObjectName("chip")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, t=chip: self._send_quick_prompt(t))
-            chips.addWidget(btn)
-        chips.addStretch(1)
+            chips.addWidget(btn, *divmod(i, 2))
         lay.addLayout(chips)
         return hero
 
@@ -1391,9 +1691,53 @@ class LunaApp(QMainWindow):
         self.theme_menu.textActivated.connect(self._on_theme_selected)
         theme_box.addLayout(self._form_row("Theme", self.theme_menu))
 
+        l2d_box = self._settings_section(lay, "Live2D Character")
+        self.live2d_model_combo = QComboBox()
+        self.live2d_model_combo.currentIndexChanged.connect(self._on_live2d_model_selected)
+        l2d_box.addLayout(self._form_row("Active Model", self.live2d_model_combo))
+        self._refresh_live2d_model_combo(select_path=self._resolve_initial_live2d_model())
+
+        btn_row = QHBoxLayout()
+        browse_btn = QPushButton("Browse .model3.json…")
+        browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        browse_btn.clicked.connect(self._browse_live2d_model)
+        btn_row.addWidget(browse_btn)
+
+        self.live2d_dl_btn = QPushButton("Download Starter (Mao)")
+        self.live2d_dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.live2d_dl_btn.clicked.connect(self._download_starter_live2d)
+        btn_row.addWidget(self.live2d_dl_btn)
+        btn_row.addStretch(1)
+        l2d_box.addLayout(btn_row)
+
+        self.cb_l2d_eye = QCheckBox("Eye & Cursor Tracking")
+        self.cb_l2d_eye.setChecked(LIVE2D_EYE_TRACKING)
+        self.cb_l2d_eye.toggled.connect(self._on_live2d_eye_toggled)
+        l2d_box.addWidget(self.cb_l2d_eye)
+
+        self.cb_l2d_idle = QCheckBox("Idle Live Activities")
+        self.cb_l2d_idle.setChecked(LIVE2D_IDLE_ACTIVITIES)
+        self.cb_l2d_idle.toggled.connect(self._on_live2d_idle_toggled)
+        l2d_box.addWidget(self.cb_l2d_idle)
+
+        self.cb_l2d_lip = QCheckBox("Audio Lip-Sync (Piper TTS)")
+        self.cb_l2d_lip.setChecked(LIVE2D_LIP_SYNC)
+        self.cb_l2d_lip.toggled.connect(self._on_live2d_lip_toggled)
+        l2d_box.addWidget(self.cb_l2d_lip)
+
+        self.cb_l2d_backdrop = QCheckBox("Mystical Stage Backdrop")
+        self.cb_l2d_backdrop.setChecked(LIVE2D_BACKDROP)
+        self.cb_l2d_backdrop.toggled.connect(self._on_live2d_backdrop_toggled)
+        l2d_box.addWidget(self.cb_l2d_backdrop)
+
+        l2d_box.addWidget(self._label(
+            f"Drop any Cubism 3/4 Live2D model folder into '{LIVE2D_MODELS_DIR}/' or click Browse to load your own adult Luna model.",
+            "muted", wrap=True,
+        ))
+
         sys_box = self._settings_section(lay, "System")
         sys_box.addWidget(self._label(
-            "Use the power icons in the right sidebar to shut down, restart, or sleep this computer.", "muted", wrap=True,
+            "Use the power icons at the bottom of the left sidebar to shut down, restart, or sleep this computer.", "muted", wrap=True,
         ))
         lay.addStretch(1)
         scroll.setWidget(body)
@@ -1411,99 +1755,89 @@ class LunaApp(QMainWindow):
         apply_settings({"theme": key})
         self._apply_theme()
 
-    # ---------------- right sidebar ----------------
-    def _build_right_sidebar(self):
-        bar = QFrame()
-        bar.setObjectName("sidebar")
-        bar.setFixedWidth(300)
-        lay = QVBoxLayout(bar)
-        lay.setContentsMargins(20, 26, 20, 18)
-        lay.setSpacing(0)
+    def _toggle_live2d_compact(self, compact):
+        if hasattr(self, "live2d_stage"):
+            self.live2d_stage.set_compact(compact)
+        if hasattr(self, "live2d_wrap"):
+            self.live2d_wrap.updateGeometry()
+            self.centralWidget().layout().activate()
+        apply_settings({"live2d_compact": bool(compact)})
 
-        profile = QHBoxLayout()
-        profile.setSpacing(10)
-        avatar = QLabel()
-        avatar.setPixmap(make_avatar_pixmap(52))
-        avatar.setFixedSize(52, 52)
-        profile.addWidget(avatar)
-        who = QVBoxLayout()
-        who.setSpacing(0)
-        who.addWidget(self._label("Luna", "profileName"))
-        online = QLabel("●  Online")
-        online.setStyleSheet("color: #33d17a; font-size: 12px;")
-        who.addWidget(online)
-        profile.addLayout(who)
-        profile.addStretch(1)
-        lay.addLayout(profile)
-        lay.addSpacing(14)
+    def _refresh_live2d_model_combo(self, select_path=None):
+        if not hasattr(self, "live2d_model_combo"):
+            return
+        self.live2d_model_combo.blockSignals(True)
+        self.live2d_model_combo.clear()
+        items = discover_live2d_models(LIVE2D_MODELS_DIR)
+        known_paths = {it["path"] for it in items}
+        if select_path and os.path.exists(select_path) and str(Path(select_path).resolve()) not in known_paths:
+            items.append({
+                "name": f"{Path(select_path).parent.name} (custom)",
+                "path": str(Path(select_path).resolve()),
+            })
+        if not items:
+            self.live2d_model_combo.addItem("No models found", "")
+        else:
+            for it in items:
+                self.live2d_model_combo.addItem(it["name"], it["path"])
+        if select_path:
+            resolved = str(Path(select_path).resolve())
+            for i in range(self.live2d_model_combo.count()):
+                if self.live2d_model_combo.itemData(i) == resolved:
+                    self.live2d_model_combo.setCurrentIndex(i)
+                    break
+        self.live2d_model_combo.blockSignals(False)
 
-        self._section_header(lay, "◈  Quick Actions")
-        grid = QGridLayout()
-        grid.setSpacing(12)
-        actions = [
-            ("💬", "Ask Anything", self.qa_ask_anything),
-            ("✅", "Create Task", self.qa_create_task),
-            ("🗂", "Open Apps", self.qa_open_apps),
-            ("🎙", "Voice Chat", self.qa_toggle_voice),
-        ]
-        for i, (icon, label, cmd) in enumerate(actions):
-            btn = QPushButton(f"{icon}\n{label}")
-            btn.setObjectName("qa")
-            btn.setMinimumHeight(64)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(cmd)
-            if label == "Voice Chat":
-                btn.setCheckable(True)
-                self.voice_chat_btn = btn
-            grid.addWidget(btn, *divmod(i, 2))
-        lay.addLayout(grid)
-        lay.addSpacing(14)
+    def _on_live2d_model_selected(self, index):
+        if index < 0:
+            return
+        path = self.live2d_model_combo.itemData(index)
+        if path and os.path.exists(path):
+            apply_settings({"live2d_model": path})
+            self.live2d_stage.load_model(path)
 
-        self._section_header(lay, "🗓  Today's Overview")
-        self.overview_values = {}
-        for key, icon, name, handler in (
-            ("tasks", "✅", "Tasks", self.show_tasks_popup),
-            ("reminders", "🔔", "Reminders", self.show_reminders_popup),
-            ("messages", "💬", "Messages", lambda: self._show_page("chat")),
-            ("system", "⚙", "System", lambda: self._show_page("settings")),
-        ):
-            row = ClickableRow(icon, name)
-            row.clicked.connect(handler)
-            lay.addWidget(row)
-            self.overview_values[key] = row.value
-        lay.addSpacing(14)
+    def _browse_live2d_model(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Live2D Model", LIVE2D_MODELS_DIR, "Live2D Model (*.model3.json);;All Files (*)"
+        )
+        if path:
+            resolved = str(Path(path).resolve())
+            apply_settings({"live2d_model": resolved})
+            self._refresh_live2d_model_combo(select_path=resolved)
+            self.live2d_stage.load_model(resolved)
 
-        self._section_header(lay, "🖥  System Info")
-        self.info_labels = {}
-        for key, label in [("time", "Time"), ("date", "Date"), ("mood", "Mood"), ("uptime", "Uptime"), ("camera", "Camera")]:
-            row = QHBoxLayout()
-            row.setContentsMargins(0, 3, 0, 3)
-            row.addWidget(self._label(label, "muted"))
-            row.addStretch(1)
-            val = self._label("—", "infoValue")
-            row.addWidget(val)
-            lay.addLayout(row)
-            self.info_labels[key] = val
-        lay.addSpacing(10)
+    def _download_starter_live2d(self):
+        self.live2d_dl_btn.setEnabled(False)
+        self.live2d_dl_btn.setText("Downloading…")
 
-        power = QHBoxLayout()
-        power.setSpacing(4)
-        for text, name, action in (
-            ("⏻ Shutdown", "powerShutdown", "shutdown"),
-            ("⟳ Restart", "powerRestart", "restart"),
-            ("☾ Sleep", "powerSleep", "sleep"),
-        ):
-            btn = QPushButton(text)
-            btn.setObjectName(name)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _=False, a=action: self._confirm_power(a))
-            power.addWidget(btn)
-        lay.addLayout(power)
+        def worker():
+            path = ensure_starter_model(LIVE2D_MODELS_DIR)
+            self._emit("sig_live2d_model_ready", path or "")
 
-        lay.addStretch(1)
-        self.right_quote_label = self._label("", "quote", wrap=True, align=Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self.right_quote_label)
-        return bar
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_live2d_eye_toggled(self, checked):
+        apply_settings({"live2d_eye_tracking": checked})
+        self.live2d_stage.set_eye_tracking(checked)
+
+    def _on_live2d_idle_toggled(self, checked):
+        apply_settings({"live2d_idle_activities": checked})
+        self.live2d_stage.set_idle_activities_enabled(checked)
+
+    def _on_live2d_lip_toggled(self, checked):
+        apply_settings({"live2d_lip_sync": checked})
+        self.live2d_stage.set_lip_sync_enabled(checked)
+
+    def _on_live2d_backdrop_toggled(self, checked):
+        apply_settings({"live2d_backdrop": checked})
+        self.live2d_stage.set_backdrop_enabled(checked)
+
+    def _on_live2d_backdrop_changed(self, checked):
+        apply_settings({"live2d_backdrop": checked})
+        if hasattr(self, "cb_l2d_backdrop") and self.cb_l2d_backdrop.isChecked() != checked:
+            self.cb_l2d_backdrop.blockSignals(True)
+            self.cb_l2d_backdrop.setChecked(checked)
+            self.cb_l2d_backdrop.blockSignals(False)
 
     # ---------------- quick actions ----------------
     def qa_ask_anything(self):
@@ -1552,20 +1886,25 @@ class LunaApp(QMainWindow):
     def _tick_system_info(self):
         now = datetime.datetime.now()
         self.info_labels["time"].setText(now.strftime("%I:%M %p"))
-        self.info_labels["date"].setText(now.strftime("%b %d, %Y"))
+        self.info_labels["date"].setText(now.strftime("%b %d"))
         mood_map = {"idle": "Calm ♡", "listening": "Curious ✦", "speaking": "Chatty ♪", "executing": "Focused ⚡", "confirm": "Alert ⚠"}
-        self.info_labels["mood"].setText(mood_map.get(self.current_mode, "Calm ♡"))
+        mood = mood_map.get(self.current_mode, "Calm ♡")
+        self.info_labels["mood"].setText(mood)
+        if hasattr(self, "live2d_stage"):
+            self.live2d_stage.set_mood_text(mood)
         elapsed = int(time.time() - self.start_time)
         h, rem = divmod(elapsed, 3600)
         m, s = divmod(rem, 60)
-        self.info_labels["uptime"].setText(f"{h:02d}:{m:02d}:{s:02d}")
+        uptime = f"{h:02d}:{m:02d}:{s:02d}"
+        self.info_labels["uptime"].setText(uptime)
+        if hasattr(self, "_time_pill"):
+            self._time_pill.setToolTip(f"{now.strftime('%A, %B %d, %Y')}  •  Uptime: {uptime}")
         self.update_overview()
 
     def _rotate_quote(self):
         text = f"“{LUNA_QUOTES[self.quote_index % len(LUNA_QUOTES)]}”"
         self.quote_index += 1
         self.quote_label.setText(text)
-        self.right_quote_label.setText(text)
 
     # ---------------- popups / modals ----------------
     def _make_dialog(self, title, width, height):
@@ -1708,6 +2047,8 @@ class LunaApp(QMainWindow):
         _stop_speech_flag.set()
         speech_done_event.set()
         self.voice_listen_active = False
+        if hasattr(self, "live2d_stage"):
+            self.live2d_stage.shutdown()
         logging.info("Luna window closed cleanly.")
         event.accept()
 
@@ -1718,6 +2059,7 @@ class LunaApp(QMainWindow):
 def mute_luna():
     _stop_speech_flag.set()
     if app:
+        app.stop_lip_sync()
         app.set_mode("idle")
         app.set_status("✦ Idle ✦")
 
@@ -1748,9 +2090,12 @@ def speak(text: str):
                 _piper_voice.synthesize_wav(text, wav_file)
             if _stop_speech_flag.is_set():
                 return
+            envelope = compute_rms_envelope(wav_path, fps=30) if (app and LIVE2D_LIP_SYNC) else []
             player = _AUDIO_PLAYERS[0]
             cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", wav_path] if player == "ffplay" else [player, wav_path]
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if app and envelope:
+                app.start_lip_sync(envelope, 30)
             while proc.poll() is None:
                 if _stop_speech_flag.is_set():
                     proc.terminate()
@@ -1759,6 +2104,8 @@ def speak(text: str):
         except Exception as e:
             logging.error(f"TTS error: {e}")
         finally:
+            if app:
+                app.stop_lip_sync()
             if proc is not None and proc.poll() is None:
                 try:
                     proc.terminate()
@@ -2219,6 +2566,7 @@ def _handle_face_encoding(encoding):
             greeting = f"Hello {name}! Welcome back. How can I help you today?"
             if app:
                 app.append_message("system", f"👁 Recognised: {name}")
+                app.trigger_live2d_greet(name)
             threading.Thread(target=speak, args=(greeting,), daemon=True).start()
     elif not _awaiting_face_name.is_set():
         _awaiting_face_name.set()
@@ -2433,11 +2781,12 @@ if __name__ == "__main__":
 
     app = LunaApp()
     app.show()
-    app.append_message(
-        "luna",
-        f"Hello {USER_NAME}! I'm Luna, your mystical assistant. Type below or tap the "
-        "mic whenever you're ready — or turn on Voice Chat for hands-free conversation.",
-    )
+    if not app.chat_history:
+        app.append_message(
+            "luna",
+            f"Hello {USER_NAME}! I'm Luna, your mystical assistant. Type below or tap the "
+            "mic whenever you're ready — or turn on Voice Chat for hands-free conversation.",
+        )
     face_thread = start_face_recognition()
     try:
         exit_code = qt_app.exec()

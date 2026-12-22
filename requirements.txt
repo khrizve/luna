@@ -5,6 +5,7 @@ requests
 
 # Speech Processing & TTS
 SpeechRecognition
+PyAudio
 piper-tts
 
 # Entertainment & Media
@@ -14,6 +15,9 @@ yt-dlp
 # Face Recognition & Computer Vision
 opencv-python
 numpy
+
+# Live2D Character
+live2d-py
 
 # ------------------------------------------------------------
 # Additional System Dependencies (Non-Python)
