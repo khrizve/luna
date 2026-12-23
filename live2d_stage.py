@@ -713,7 +713,7 @@ class Live2DCanvas(QOpenGLWidget):
         self._lip_value = 0.0
 
     def set_default_framing(self, scale: float, offset_y: float = 0.0) -> None:
-        self._default_scale = max(0.6, min(2.4, float(scale)))
+        self._default_scale = max(0.35, min(2.5, float(scale)))
         self._default_offset_y = max(-1.5, min(1.5, float(offset_y)))
         self._scale = self._default_scale
         self._offset_x = 0.0
@@ -727,7 +727,7 @@ class Live2DCanvas(QOpenGLWidget):
         self._apply_view_transform()
 
     def set_zoom(self, scale: float) -> None:
-        self._scale = max(0.6, min(2.2, scale))
+        self._scale = max(0.35, min(2.5, scale))
         self._apply_view_transform()
 
     def set_offset(self, dx: float, dy: float) -> None:
@@ -786,18 +786,19 @@ class Live2DCanvas(QOpenGLWidget):
                             model.SetPartOpacity(idx, 0.0)
                 except Exception:
                     pass
+            auto_scale, auto_offset_y = (self.DEFAULT_SCALE, 0.0)
+            if meta.get("scale") is None or meta.get("offset_y") is None:
+                auto_scale, auto_offset_y = self._compute_auto_framing(model)
             if meta.get("scale") is not None:
-                self._default_scale = max(0.6, min(2.4, float(meta["scale"])))
-                self._scale = self._default_scale
+                self._default_scale = max(0.35, min(2.5, float(meta["scale"])))
             else:
-                self._default_scale = self.DEFAULT_SCALE
-                self._scale = self._default_scale
+                self._default_scale = max(0.35, min(2.5, auto_scale))
+            self._scale = self._default_scale
             if meta.get("offset_y") is not None:
                 self._default_offset_y = max(-1.5, min(1.5, float(meta["offset_y"])))
-                self._offset_y = self._default_offset_y
             else:
-                self._default_offset_y = 0.0
-                self._offset_y = 0.0
+                self._default_offset_y = max(-1.5, min(1.5, auto_offset_y))
+            self._offset_y = self._default_offset_y
             self._offset_x = 0.0
             self._apply_view_transform()
             self._start_idle_motion()
@@ -807,6 +808,52 @@ class Live2DCanvas(QOpenGLWidget):
             logging.error(f"Failed loading Live2D model {model_path}: {e}")
             self._model = None
             self.sig_model_error.emit(str(e))
+
+    def _compute_auto_framing(self, model) -> tuple[float, float]:
+        """Compute (scale, offset_y) so off-center models (e.g. VTuber rigs whose
+        origin sits at chest/face height) fit cleanly head-to-toe while leaving
+        already centered models (Mao, Haru) at native (1.0, 0.0) framing."""
+        try:
+            model.SetScale(self.DEFAULT_SCALE)
+            model.SetOffset(0.0, 0.0)
+            model.Update()
+            _, canvas_h = model.GetCanvasSize()
+            max_drawable_h = float(canvas_h) * 1.35 if canvas_h and canvas_h > 0 else float("inf")
+            sy_base = float(model.GetMvp()[5])
+            if sy_base <= 1e-6:
+                return (self.DEFAULT_SCALE, 0.0)
+
+            min_y, max_y = float("inf"), float("-inf")
+            for idx in range(len(model.GetDrawableIds())):
+                verts = model.GetDrawableVertices(idx)
+                if not verts:
+                    continue
+                ys = verts[1::2]
+                lo, hi = min(ys), max(ys)
+                if (hi - lo) > max_drawable_h:
+                    continue
+                if lo < min_y:
+                    min_y = lo
+                if hi > max_y:
+                    max_y = hi
+
+            if not (min_y < max_y):
+                return (self.DEFAULT_SCALE, 0.0)
+
+            top_ndc = max_y * sy_base
+            bot_ndc = min_y * sy_base
+            mid_ndc = 0.5 * (top_ndc + bot_ndc)
+            if abs(mid_ndc) <= 0.15 and bot_ndc >= -1.08 and top_ndc <= 1.20:
+                return (self.DEFAULT_SCALE, 0.0)
+
+            target_h = 1.88
+            span_ndc = top_ndc - bot_ndc
+            scale = max(0.35, min(2.5, min(self.DEFAULT_SCALE, target_h / span_ndc)))
+            offset_y = max(-1.5, min(1.5, -0.5 * (min_y + max_y) * (sy_base * scale)))
+            return (scale, offset_y)
+        except Exception as e:
+            logging.debug(f"Auto framing skipped: {e}")
+            return (self.DEFAULT_SCALE, 0.0)
 
     def _apply_view_transform(self) -> None:
         if self._model is None:
