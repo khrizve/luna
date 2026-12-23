@@ -541,7 +541,6 @@ def build_stylesheet(accent: str, accent2: str) -> str:
     #statCard {{ background: {PANEL_BG2}; border: 1px solid {PANEL_BORDER}; border-radius: 14px; }}
     #statCard:hover {{ border-color: {accent}; }}
     #stagePanel {{ background: {PANEL_BG}; border: 2px solid {PANEL_BORDER}; border-radius: 20px; }}
-    #stageBubble {{ background: rgba(22, 22, 52, 230); border: 1px solid {accent}; border-radius: 12px; padding: 8px 12px; font-size: 12px; color: {TEXT_LIGHT}; }}
     #divider {{ background: {PANEL_BORDER}; border: none; min-height: 1px; max-height: 1px; }}
     #vDivider {{ background: {PANEL_BORDER}; border: none; min-width: 1px; max-width: 1px; }}
     #hero {{ background: {PANEL_BG}; border: 1px solid {PANEL_BORDER}; border-radius: 20px; }}
@@ -858,8 +857,6 @@ class LunaApp(QMainWindow):
         self.home_chat_view.add_message(entry)
         self.chat_page_view.add_message(entry)
         self.update_overview()
-        if role == "luna" and hasattr(self, "live2d_stage"):
-            self.live2d_stage.show_speech_snippet(text)
 
     def _on_mode(self, mode):
         self.current_mode = mode
@@ -1731,7 +1728,7 @@ class LunaApp(QMainWindow):
         l2d_box.addWidget(self.cb_l2d_backdrop)
 
         l2d_box.addWidget(self._label(
-            f"Drop any Cubism 3/4 Live2D model folder into '{LIVE2D_MODELS_DIR}/' or click Browse to load your own adult Luna model.",
+            f"Drop any Cubism 3/4 Live2D model folder into '{LIVE2D_MODELS_DIR}/' or click Browse to load your own Live2D model.",
             "muted", wrap=True,
         ))
 
