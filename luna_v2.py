@@ -44,10 +44,12 @@ from PyQt6.QtWidgets import (
 # conflict where onnxruntime loaded first causes live2d DetectVersion std::bad_alloc.
 from live2d_stage import (
     LIVE2D_MODELS_DIR,
+    LUNAR_SIGIL_ID,
     Live2DCharacterStage,
     compute_rms_envelope,
     discover_live2d_models,
     ensure_starter_model,
+    is_lunar_sigil_path,
 )
 from piper import PiperVoice
 from piper.download_voices import download_voice
@@ -907,6 +909,8 @@ class LunaApp(QMainWindow):
 
     # ---------------- layout scaffolding ----------------
     def _resolve_initial_live2d_model(self):
+        if is_lunar_sigil_path(LIVE2D_MODEL_PATH):
+            return LUNAR_SIGIL_ID
         if LIVE2D_MODEL_PATH and os.path.exists(LIVE2D_MODEL_PATH):
             return LIVE2D_MODEL_PATH
         discovered = discover_live2d_models(LIVE2D_MODELS_DIR)
@@ -914,11 +918,7 @@ class LunaApp(QMainWindow):
             for item in discovered:
                 if item["name"] == LIVE2D_MODEL_PATH:
                     return item["path"]
-        for preferred in ("luna", "mao"):
-            for item in discovered:
-                if item["name"].lower() == preferred:
-                    return item["path"]
-        return discovered[0]["path"] if discovered else None
+        return LUNAR_SIGIL_ID
 
     def _build_layout(self):
         central = QFrame()
@@ -1765,22 +1765,25 @@ class LunaApp(QMainWindow):
             return
         self.live2d_model_combo.blockSignals(True)
         self.live2d_model_combo.clear()
-        items = discover_live2d_models(LIVE2D_MODELS_DIR)
+        items = [{"name": "✦ Lunar Sigil (Built-in)", "path": LUNAR_SIGIL_ID}]
+        items.extend(discover_live2d_models(LIVE2D_MODELS_DIR))
         known_paths = {it["path"] for it in items}
-        if select_path and os.path.exists(select_path) and str(Path(select_path).resolve()) not in known_paths:
+        if (
+            select_path
+            and not is_lunar_sigil_path(select_path)
+            and os.path.exists(select_path)
+            and str(Path(select_path).resolve()) not in known_paths
+        ):
             items.append({
                 "name": f"{Path(select_path).parent.name} (custom)",
                 "path": str(Path(select_path).resolve()),
             })
-        if not items:
-            self.live2d_model_combo.addItem("No models found", "")
-        else:
-            for it in items:
-                self.live2d_model_combo.addItem(it["name"], it["path"])
+        for it in items:
+            self.live2d_model_combo.addItem(it["name"], it["path"])
         if select_path:
-            resolved = str(Path(select_path).resolve())
+            target = LUNAR_SIGIL_ID if is_lunar_sigil_path(select_path) else str(Path(select_path).resolve())
             for i in range(self.live2d_model_combo.count()):
-                if self.live2d_model_combo.itemData(i) == resolved:
+                if self.live2d_model_combo.itemData(i) == target:
                     self.live2d_model_combo.setCurrentIndex(i)
                     break
         self.live2d_model_combo.blockSignals(False)
@@ -1789,7 +1792,7 @@ class LunaApp(QMainWindow):
         if index < 0:
             return
         path = self.live2d_model_combo.itemData(index)
-        if path and os.path.exists(path):
+        if path and (is_lunar_sigil_path(path) or os.path.exists(path)):
             apply_settings({"live2d_model": path})
             self.live2d_stage.load_model(path)
 

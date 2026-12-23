@@ -28,8 +28,10 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCursor
 from PyQt6.QtOpenGLWidgets import QOpenGLWidget
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout,
 )
+
+from lunar_sigil import LUNAR_SIGIL_ID, LunarSigilCanvas, is_lunar_sigil_path
 
 try:
     import numpy as np
@@ -1309,32 +1311,31 @@ class Live2DCharacterStage(QFrame):
         header.addWidget(self.model_tag)
         root.addLayout(header)
 
-        # Live2D canvas or fallback message
+        # Dual-backend canvas stack: LunarSigilCanvas (built-in) & lazy Live2DCanvas (.model3.json)
         self.canvas_frame = QFrame()
         self.canvas_frame.setObjectName("inner")
         cf_lay = QVBoxLayout(self.canvas_frame)
         cf_lay.setContentsMargins(2, 2, 2, 2)
 
-        if _LIVE2D_AVAILABLE:
-            self.canvas = Live2DCanvas(model_path=model_path, parent=self.canvas_frame)
-            self.canvas.set_cursor_tracking(eye_tracking)
-            self.canvas.set_lip_sync_enabled(lip_sync)
-            self.canvas.set_accent_rgb(*_hex_to_rgb_f(self._accent))
-            self.canvas.set_backdrop_enabled(backdrop_enabled)
-            self.canvas.sig_interacted.connect(self._on_canvas_interacted)
-            self.canvas.sig_model_loaded.connect(self._on_model_loaded)
-            self.canvas.sig_model_error.connect(self._on_model_error)
-            cf_lay.addWidget(self.canvas, 1)
-        else:
-            self.canvas = None
-            msg = QLabel(
-                "Live2D engine (live2d-py) is not installed.\n\n"
-                "Run:\npip install live2d-py"
-            )
-            msg.setObjectName("muted")
-            msg.setWordWrap(True)
-            msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            cf_lay.addWidget(msg, 1)
+        self.canvas_stack = QStackedWidget()
+        self.sigil_canvas = LunarSigilCanvas(parent=self.canvas_frame)
+        self.sigil_canvas.set_cursor_tracking(eye_tracking)
+        self.sigil_canvas.set_lip_sync_enabled(lip_sync)
+        self.sigil_canvas.set_accent_rgb(*_hex_to_rgb_f(self._accent))
+        self.sigil_canvas.set_backdrop_enabled(backdrop_enabled)
+        self.sigil_canvas.sig_interacted.connect(self._on_canvas_interacted)
+        self.sigil_canvas.sig_model_loaded.connect(self._on_model_loaded)
+        self.sigil_canvas.sig_model_error.connect(self._on_model_error)
+        self.canvas_stack.addWidget(self.sigil_canvas)
+
+        self._gl_canvas_kwargs = {
+            "eye_tracking": bool(eye_tracking),
+            "lip_sync": bool(lip_sync),
+            "backdrop_enabled": bool(backdrop_enabled),
+        }
+        self.gl_canvas: Live2DCanvas | None = None
+        self.canvas = self.sigil_canvas
+        cf_lay.addWidget(self.canvas_stack, 1)
 
         self.fallback_label = QLabel("")
         self.fallback_label.setObjectName("muted")
@@ -1343,6 +1344,8 @@ class Live2DCharacterStage(QFrame):
         self.fallback_label.hide()
         cf_lay.addWidget(self.fallback_label)
         root.addWidget(self.canvas_frame, 1)
+
+        self.load_model(model_path or LUNAR_SIGIL_ID)
 
         # Mini input bar shown beneath Luna when the right Chat panel is collapsed
         self.mini_input_bar = QFrame()
@@ -1417,12 +1420,34 @@ class Live2DCharacterStage(QFrame):
             f"#stagePanel {{ background: #0e0e26; border: 2px solid {hex_color}; border-radius: 20px; }}"
         )
 
+    def _ensure_gl_canvas(self) -> Live2DCanvas | None:
+        if not _LIVE2D_AVAILABLE:
+            return None
+        if self.gl_canvas is None:
+            glc = Live2DCanvas(parent=self.canvas_frame)
+            glc.set_cursor_tracking(self._gl_canvas_kwargs["eye_tracking"])
+            glc.set_lip_sync_enabled(self._gl_canvas_kwargs["lip_sync"])
+            glc.set_accent_rgb(*_hex_to_rgb_f(self._accent))
+            glc.set_backdrop_enabled(self._backdrop_enabled)
+            glc.sig_interacted.connect(self._on_canvas_interacted)
+            glc.sig_model_loaded.connect(self._on_model_loaded)
+            glc.sig_model_error.connect(self._on_model_error)
+            self.canvas_stack.addWidget(glc)
+            self.gl_canvas = glc
+        return self.gl_canvas
+
+    def _all_canvases(self) -> list:
+        out = [self.sigil_canvas]
+        if self.gl_canvas is not None:
+            out.append(self.gl_canvas)
+        return out
+
     # ---------------- public API ----------------
     def set_accent(self, accent: str, accent2: str) -> None:
         self._accent = accent
         self._accent2 = accent2
-        if self.canvas is not None:
-            self.canvas.set_accent_rgb(*_hex_to_rgb_f(accent))
+        for c in self._all_canvases():
+            c.set_accent_rgb(*_hex_to_rgb_f(accent))
         if self._mode == "idle":
             self.status_dot.setStyleSheet(f"color: {accent}; font-size: 11px;")
             self._apply_border_color(accent)
@@ -1467,23 +1492,39 @@ class Live2DCharacterStage(QFrame):
             self.backdrop_btn.blockSignals(True)
             self.backdrop_btn.setChecked(enabled)
             self.backdrop_btn.blockSignals(False)
-        if self.canvas is not None:
-            self.canvas.set_backdrop_enabled(enabled)
+        for c in self._all_canvases():
+            c.set_backdrop_enabled(enabled)
 
-    def load_model(self, model_path: str) -> None:
-        if self.canvas is None:
-            self._on_model_error("live2d-py is not installed.")
+    def load_model(self, model_path: str | None) -> None:
+        if not model_path or is_lunar_sigil_path(model_path):
+            if self.gl_canvas is not None:
+                self.gl_canvas.set_active(False)
+            self.fallback_label.hide()
+            self.canvas_stack.show()
+            self.sigil_canvas.set_active(True)
+            self.canvas_stack.setCurrentWidget(self.sigil_canvas)
+            self.canvas = self.sigil_canvas
+            self.sigil_canvas.load_model(LUNAR_SIGIL_ID)
             return
-        if not model_path or not os.path.exists(model_path):
+        if not os.path.exists(model_path):
             self._on_model_error(f"Model file not found: {model_path}")
             return
+        glc = self._ensure_gl_canvas()
+        if glc is None:
+            self._on_model_error("live2d-py is not installed for .model3.json rigs.")
+            return
+        self.sigil_canvas.set_active(False)
         self.fallback_label.hide()
-        self.canvas.show()
-        self.canvas.load_model(model_path)
+        self.canvas_stack.show()
+        glc.set_active(True)
+        self.canvas_stack.setCurrentWidget(glc)
+        self.canvas = glc
+        glc.load_model(model_path)
 
     def set_eye_tracking(self, enabled: bool) -> None:
-        if self.canvas is not None:
-            self.canvas.set_cursor_tracking(bool(enabled))
+        self._gl_canvas_kwargs["eye_tracking"] = bool(enabled)
+        for c in self._all_canvases():
+            c.set_cursor_tracking(bool(enabled))
 
     def set_idle_activities_enabled(self, enabled: bool) -> None:
         self.idle_activities_enabled = bool(enabled)
@@ -1493,8 +1534,9 @@ class Live2DCharacterStage(QFrame):
             self._activity_timer.stop()
 
     def set_lip_sync_enabled(self, enabled: bool) -> None:
-        if self.canvas is not None:
-            self.canvas.set_lip_sync_enabled(bool(enabled))
+        self._gl_canvas_kwargs["lip_sync"] = bool(enabled)
+        for c in self._all_canvases():
+            c.set_lip_sync_enabled(bool(enabled))
 
     def start_lip_sync(self, envelope: list[float], fps: int = 30) -> None:
         if self.canvas is not None:
@@ -1512,6 +1554,9 @@ class Live2DCharacterStage(QFrame):
 
         if self.canvas is None:
             return
+
+        if hasattr(self.canvas, "set_mode_visual"):
+            self.canvas.set_mode_visual(mode)
 
         if mode == "idle":
             self._temp_activity_until = 0.0
@@ -1556,8 +1601,8 @@ class Live2DCharacterStage(QFrame):
 
     def shutdown(self) -> None:
         self._activity_timer.stop()
-        if self.canvas is not None:
-            self.canvas.shutdown()
+        for c in self._all_canvases():
+            c.shutdown()
 
     # ---------------- internal slots ----------------
     def _on_backdrop_btn_toggled(self, checked: bool) -> None:
@@ -1575,18 +1620,20 @@ class Live2DCharacterStage(QFrame):
         self.canvas.set_expression(exprs[index % len(exprs)], fadeout_ms=fadeout_ms)
 
     def _on_model_loaded(self, model_path: str, _meta: dict) -> None:
-        name = Path(model_path).parent.name
-        self.model_tag.setText(name)
         self.fallback_label.hide()
-        if self.canvas is not None:
-            self.canvas.show()
-        self.activity_label.setText(f"✦ {name} is ready ♡")
+        self.canvas_stack.show()
+        if is_lunar_sigil_path(model_path):
+            self.model_tag.setText("Lunar Sigil")
+            self.activity_label.setText("✦ Lunar Sigil awakened ♡")
+        else:
+            name = Path(model_path).parent.name
+            self.model_tag.setText(name)
+            self.activity_label.setText(f"✦ {name} is ready ♡")
 
     def _on_model_error(self, message: str) -> None:
         self.fallback_label.setText(f"Character model not loaded.\n{message}\n\nOpen Settings → Live2D Character to download or pick a model.")
         self.fallback_label.show()
-        if self.canvas is not None:
-            self.canvas.hide()
+        self.canvas_stack.hide()
         self.activity_label.setText("✦ No model loaded")
 
     def _on_canvas_interacted(self, area: str) -> None:
