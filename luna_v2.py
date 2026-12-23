@@ -1441,6 +1441,8 @@ class LunaApp(QMainWindow):
         threading.Thread(target=process_command, args=(text.lower(),), daemon=True).start()
 
     def _handle_mic(self):
+        if _mic_lock.locked():
+            return
         threading.Thread(target=self._mic_worker, daemon=True).start()
 
     def _mic_worker(self):
@@ -2125,31 +2127,43 @@ def speak(text: str):
         app.set_status("✦ Idle ✦")
 
 
-def listen(timeout: int = 6, phrase_limit: int = 12) -> str:
-    if app:
-        app.set_mode("listening")
-        app.set_status("✦ Listening ✦")
+_mic_lock = threading.Lock()
 
-    recognizer = sr.Recognizer()
-    try:
-        mic = sr.Microphone()
-    except (OSError, AttributeError) as e:
-        logging.error(f"Microphone unavailable: {e}")
-        if app:
-            app.append_message("error", "Microphone not found — use the text input below.")
-            app.set_mode("idle")
-            app.set_status("✦ Idle ✦")
+
+def listen(timeout: int = 6, phrase_limit: int = 12) -> str:
+    if not _mic_lock.acquire(blocking=False):
         return ""
 
-    with mic as source:
-        recognizer.adjust_for_ambient_noise(source, duration=0.5)
+    audio = None
+    try:
+        if app:
+            app.set_mode("listening")
+            app.set_status("✦ Listening ✦")
+
+        recognizer = sr.Recognizer()
         try:
-            audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=phrase_limit)
-        except sr.WaitTimeoutError:
+            mic = sr.Microphone()
+            with mic as source:
+                recognizer.adjust_for_ambient_noise(source, duration=0.5)
+                try:
+                    audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=phrase_limit)
+                except sr.WaitTimeoutError:
+                    if app:
+                        app.set_mode("idle")
+                        app.set_status("✦ Idle ✦")
+                    return ""
+        except (OSError, AttributeError) as e:
+            logging.error(f"Microphone unavailable: {e}")
             if app:
+                app.append_message("error", "Microphone not found — use the text input below.")
                 app.set_mode("idle")
                 app.set_status("✦ Idle ✦")
             return ""
+    finally:
+        _mic_lock.release()
+
+    if audio is None:
+        return ""
 
     if app:
         app.set_mode("executing")
