@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -27,8 +28,10 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCursor
 from PyQt6.QtOpenGLWidgets import QOpenGLWidget
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout,
 )
+
+from lunar_sigil import LUNAR_SIGIL_ID, LunarSigilCanvas, is_lunar_sigil_path
 
 try:
     import numpy as np
@@ -438,6 +441,7 @@ def discover_live2d_models(models_dir: str = LIVE2D_MODELS_DIR) -> list[dict]:
             "name": path.parent.name,
             "path": str(path.resolve()),
         })
+    found.sort(key=lambda it: it["name"].lower())
     return found
 
 
@@ -447,7 +451,11 @@ def parse_model_metadata(model_json_path: str) -> dict:
         "lip_sync_ids": ["ParamMouthOpenY", "ParamA"],
         "expressions": [],
         "motions": {},
+        "motion_lookup": {},
         "hit_areas": [],
+        "hidden_parts": [],
+        "scale": None,
+        "offset_y": None,
     }
     try:
         with open(model_json_path, "r", encoding="utf-8") as f:
@@ -466,13 +474,50 @@ def parse_model_metadata(model_json_path: str) -> dict:
         e["Name"] for e in (refs.get("Expressions") or []) if isinstance(e, dict) and e.get("Name")
     ]
     motions = refs.get("Motions") or {}
+    lookup: dict[str, list[tuple[str, int]]] = {
+        "idle": [], "head": [], "body": [], "greet": [], "action": [],
+    }
     if isinstance(motions, dict):
         meta["motions"] = {
             k: len(v) for k, v in motions.items() if isinstance(v, list) and len(v) > 0
         }
+        for grp_name, items in motions.items():
+            if not isinstance(items, list):
+                continue
+            g_low = grp_name.lower()
+            for idx, item in enumerate(items):
+                file_path = item.get("File", "") if isinstance(item, dict) else ""
+                stem = Path(file_path).stem.lower()
+                if stem.endswith(".motion3"):
+                    stem = stem[:-8]
+                ref = (grp_name, idx)
+                if (g_low == "idle" or stem.startswith("idle")) and "touch_idle" not in stem:
+                    lookup["idle"].append(ref)
+                if "head" in g_low or "head" in stem:
+                    lookup["head"].append(ref)
+                if any(tok in g_low or tok in stem for tok in ("body", "tap", "main_", "touch_special")):
+                    lookup["body"].append(ref)
+                if any(tok in g_low or tok in stem for tok in ("login", "home", "wedding", "complete")):
+                    lookup["greet"].append(ref)
+                if any(tok in g_low or tok in stem for tok in ("special", "main_", "effect", "complete", "tapbody")):
+                    lookup["action"].append(ref)
+    meta["motion_lookup"] = {k: v for k, v in lookup.items() if v}
     meta["hit_areas"] = [
         h.get("Name", "") for h in (data.get("HitAreas") or []) if isinstance(h, dict) and h.get("Name")
     ]
+    overrides_path = Path(model_json_path).parent / "luna_overrides.json"
+    if overrides_path.exists():
+        try:
+            with open(overrides_path, "r", encoding="utf-8") as f:
+                ov = json.load(f)
+            if isinstance(ov.get("hidden_parts"), list):
+                meta["hidden_parts"] = [str(p) for p in ov["hidden_parts"]]
+            if isinstance(ov.get("scale"), (int, float)):
+                meta["scale"] = float(ov["scale"])
+            if isinstance(ov.get("offset_y"), (int, float)):
+                meta["offset_y"] = float(ov["offset_y"])
+        except Exception as e:
+            logging.debug(f"Failed reading {overrides_path}: {e}")
     return meta
 
 
@@ -601,6 +646,7 @@ class Live2DCanvas(QOpenGLWidget):
         self._offset_y = self._default_offset_y
         self._panning = False
         self._pan_start = None
+        self._active = True
 
         # Eye/head tracking
         self.cursor_tracking = True
@@ -617,8 +663,9 @@ class Live2DCanvas(QOpenGLWidget):
         self._lip_start_ts = 0.0
         self._lip_value = 0.0
 
-        # Active model cache of valid param IDs
+        # Active model cache of valid param IDs & hidden part indices
         self._param_ids: set[str] = set()
+        self._hidden_part_indices: list[int] = []
 
         self.setMinimumSize(210, 380)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -668,7 +715,7 @@ class Live2DCanvas(QOpenGLWidget):
         self._lip_value = 0.0
 
     def set_default_framing(self, scale: float, offset_y: float = 0.0) -> None:
-        self._default_scale = max(0.6, min(2.4, float(scale)))
+        self._default_scale = max(0.35, min(2.5, float(scale)))
         self._default_offset_y = max(-1.5, min(1.5, float(offset_y)))
         self._scale = self._default_scale
         self._offset_x = 0.0
@@ -682,7 +729,7 @@ class Live2DCanvas(QOpenGLWidget):
         self._apply_view_transform()
 
     def set_zoom(self, scale: float) -> None:
-        self._scale = max(0.6, min(2.2, scale))
+        self._scale = max(0.35, min(2.5, scale))
         self._apply_view_transform()
 
     def set_offset(self, dx: float, dy: float) -> None:
@@ -731,6 +778,30 @@ class Live2DCanvas(QOpenGLWidget):
                 self._param_ids = set(model.GetParamIds())
             except Exception:
                 self._param_ids = set()
+            hidden_names = set(meta.get("hidden_parts") or [])
+            self._hidden_part_indices = []
+            if hidden_names:
+                try:
+                    for idx, pname in enumerate(model.GetPartIds()):
+                        if pname in hidden_names:
+                            self._hidden_part_indices.append(idx)
+                            model.SetPartOpacity(idx, 0.0)
+                except Exception:
+                    pass
+            auto_scale, auto_offset_y = (self.DEFAULT_SCALE, 0.0)
+            if meta.get("scale") is None or meta.get("offset_y") is None:
+                auto_scale, auto_offset_y = self._compute_auto_framing(model)
+            if meta.get("scale") is not None:
+                self._default_scale = max(0.35, min(2.5, float(meta["scale"])))
+            else:
+                self._default_scale = max(0.35, min(2.5, auto_scale))
+            self._scale = self._default_scale
+            if meta.get("offset_y") is not None:
+                self._default_offset_y = max(-1.5, min(1.5, float(meta["offset_y"])))
+            else:
+                self._default_offset_y = max(-1.5, min(1.5, auto_offset_y))
+            self._offset_y = self._default_offset_y
+            self._offset_x = 0.0
             self._apply_view_transform()
             self._start_idle_motion()
             self.sig_model_loaded.emit(model_path, meta)
@@ -739,6 +810,52 @@ class Live2DCanvas(QOpenGLWidget):
             logging.error(f"Failed loading Live2D model {model_path}: {e}")
             self._model = None
             self.sig_model_error.emit(str(e))
+
+    def _compute_auto_framing(self, model) -> tuple[float, float]:
+        """Compute (scale, offset_y) so off-center models (e.g. VTuber rigs whose
+        origin sits at chest/face height) fit cleanly head-to-toe while leaving
+        already centered models (Mao, Haru) at native (1.0, 0.0) framing."""
+        try:
+            model.SetScale(self.DEFAULT_SCALE)
+            model.SetOffset(0.0, 0.0)
+            model.Update()
+            _, canvas_h = model.GetCanvasSize()
+            max_drawable_h = float(canvas_h) * 1.35 if canvas_h and canvas_h > 0 else float("inf")
+            sy_base = float(model.GetMvp()[5])
+            if sy_base <= 1e-6:
+                return (self.DEFAULT_SCALE, 0.0)
+
+            min_y, max_y = float("inf"), float("-inf")
+            for idx in range(len(model.GetDrawableIds())):
+                verts = model.GetDrawableVertices(idx)
+                if not verts:
+                    continue
+                ys = verts[1::2]
+                lo, hi = min(ys), max(ys)
+                if (hi - lo) > max_drawable_h:
+                    continue
+                if lo < min_y:
+                    min_y = lo
+                if hi > max_y:
+                    max_y = hi
+
+            if not (min_y < max_y):
+                return (self.DEFAULT_SCALE, 0.0)
+
+            top_ndc = max_y * sy_base
+            bot_ndc = min_y * sy_base
+            mid_ndc = 0.5 * (top_ndc + bot_ndc)
+            if abs(mid_ndc) <= 0.15 and bot_ndc >= -1.08 and top_ndc <= 1.20:
+                return (self.DEFAULT_SCALE, 0.0)
+
+            target_h = 1.88
+            span_ndc = top_ndc - bot_ndc
+            scale = max(0.35, min(2.5, min(self.DEFAULT_SCALE, target_h / span_ndc)))
+            offset_y = max(-1.5, min(1.5, -0.5 * (min_y + max_y) * (sy_base * scale)))
+            return (scale, offset_y)
+        except Exception as e:
+            logging.debug(f"Auto framing skipped: {e}")
+            return (self.DEFAULT_SCALE, 0.0)
 
     def _apply_view_transform(self) -> None:
         if self._model is None:
@@ -752,14 +869,30 @@ class Live2DCanvas(QOpenGLWidget):
     def _start_idle_motion(self) -> None:
         if self._model is None:
             return
-        motions = self._meta.get("motions") or {}
-        if "Idle" in motions:
-            try:
-                self._model.StartRandomMotion("Idle", live2d.MotionPriority.IDLE)
-            except Exception:
-                pass
+        self.trigger_semantic_motion("idle", force=False, priority_override=live2d.MotionPriority.IDLE)
 
     # ---------------- expressions & motions ----------------
+    def trigger_semantic_motion(self, bucket: str, force: bool = True, priority_override: int | None = None) -> bool:
+        """Play a motion matching a semantic intent ('idle', 'head', 'body', 'greet', 'action')
+        across models with standard, lowercase, or empty-string motion group names."""
+        if self._model is None or not _LIVE2D_AVAILABLE:
+            return False
+        lookup = self._meta.get("motion_lookup") or {}
+        candidates = lookup.get(bucket) or []
+        if not candidates:
+            return self.trigger_motion("Idle" if bucket == "idle" else None, force=force)
+        grp, idx = random.choice(candidates)
+        if priority_override is not None:
+            priority = priority_override
+        else:
+            priority = live2d.MotionPriority.FORCE if force else live2d.MotionPriority.NORMAL
+        try:
+            self._model.StartMotion(grp, idx, priority)
+            return True
+        except Exception as e:
+            logging.debug(f"trigger_semantic_motion({bucket} -> {grp}:{idx}) failed: {e}")
+            return False
+
     def trigger_motion(self, group: str | None = None, index: int | None = None, force: bool = True) -> bool:
         if self._model is None or not _LIVE2D_AVAILABLE:
             return False
@@ -905,8 +1038,18 @@ class Live2DCanvas(QOpenGLWidget):
         except Exception:
             pass
 
-    def _on_tick(self) -> None:
+    def set_active(self, active: bool) -> None:
+        self._active = bool(active)
         if self._shut_down:
+            return
+        if self._active:
+            if not self._render_timer.isActive():
+                self._render_timer.start(16)
+        else:
+            self._render_timer.stop()
+
+    def _on_tick(self) -> None:
+        if self._shut_down or not self._active:
             return
         self._update_gaze()
         self.update()
@@ -991,6 +1134,9 @@ class Live2DCanvas(QOpenGLWidget):
                 for pid in self._meta.get("lip_sync_ids", []):
                     if not self._param_ids or pid in self._param_ids:
                         self._model.SetParamById(pid, lip, 1.0)
+
+            for pidx in self._hidden_part_indices:
+                self._model.SetPartOpacity(pidx, 0.0)
 
             self._model.Draw()
         except Exception as e:
@@ -1094,11 +1240,11 @@ class Live2DCanvas(QOpenGLWidget):
 
 
 # ------------------------------------------------------------
-# Docked Side Character Stage
+# Docked Center Hero Character Stage (Live2D .model3.json)
 # ------------------------------------------------------------
 class Live2DCharacterStage(QFrame):
-    """Expandable hero companion stage hosting Live2DCanvas, atmospheric backdrop,
-    floating reaction/speech bubble, optional mini input bar, and controls."""
+    """Expandable hero companion stage hosting Live2DCanvas (.model3.json rigs),
+    atmospheric backdrop, optional mini input bar, and interactive controls."""
 
     sig_backdrop_toggled = pyqtSignal(bool)
     sig_quick_send = pyqtSignal(str)
@@ -1165,32 +1311,31 @@ class Live2DCharacterStage(QFrame):
         header.addWidget(self.model_tag)
         root.addLayout(header)
 
-        # Live2D canvas or fallback message
+        # Dual-backend canvas stack: LunarSigilCanvas (built-in) & lazy Live2DCanvas (.model3.json)
         self.canvas_frame = QFrame()
         self.canvas_frame.setObjectName("inner")
         cf_lay = QVBoxLayout(self.canvas_frame)
         cf_lay.setContentsMargins(2, 2, 2, 2)
 
-        if _LIVE2D_AVAILABLE:
-            self.canvas = Live2DCanvas(model_path=model_path, parent=self.canvas_frame)
-            self.canvas.set_cursor_tracking(eye_tracking)
-            self.canvas.set_lip_sync_enabled(lip_sync)
-            self.canvas.set_accent_rgb(*_hex_to_rgb_f(self._accent))
-            self.canvas.set_backdrop_enabled(backdrop_enabled)
-            self.canvas.sig_interacted.connect(self._on_canvas_interacted)
-            self.canvas.sig_model_loaded.connect(self._on_model_loaded)
-            self.canvas.sig_model_error.connect(self._on_model_error)
-            cf_lay.addWidget(self.canvas, 1)
-        else:
-            self.canvas = None
-            msg = QLabel(
-                "Live2D engine (live2d-py) is not installed.\n\n"
-                "Run:\npip install live2d-py"
-            )
-            msg.setObjectName("muted")
-            msg.setWordWrap(True)
-            msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            cf_lay.addWidget(msg, 1)
+        self.canvas_stack = QStackedWidget()
+        self.sigil_canvas = LunarSigilCanvas(parent=self.canvas_frame)
+        self.sigil_canvas.set_cursor_tracking(eye_tracking)
+        self.sigil_canvas.set_lip_sync_enabled(lip_sync)
+        self.sigil_canvas.set_accent_rgb(*_hex_to_rgb_f(self._accent))
+        self.sigil_canvas.set_backdrop_enabled(backdrop_enabled)
+        self.sigil_canvas.sig_interacted.connect(self._on_canvas_interacted)
+        self.sigil_canvas.sig_model_loaded.connect(self._on_model_loaded)
+        self.sigil_canvas.sig_model_error.connect(self._on_model_error)
+        self.canvas_stack.addWidget(self.sigil_canvas)
+
+        self._gl_canvas_kwargs = {
+            "eye_tracking": bool(eye_tracking),
+            "lip_sync": bool(lip_sync),
+            "backdrop_enabled": bool(backdrop_enabled),
+        }
+        self.gl_canvas: Live2DCanvas | None = None
+        self.canvas = self.sigil_canvas
+        cf_lay.addWidget(self.canvas_stack, 1)
 
         self.fallback_label = QLabel("")
         self.fallback_label.setObjectName("muted")
@@ -1200,17 +1345,7 @@ class Live2DCharacterStage(QFrame):
         cf_lay.addWidget(self.fallback_label)
         root.addWidget(self.canvas_frame, 1)
 
-        # Floating speech / reaction bubble (auto-hides when idle)
-        self.speech_bubble = QLabel("")
-        self.speech_bubble.setObjectName("stageBubble")
-        self.speech_bubble.setWordWrap(True)
-        self.speech_bubble.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.speech_bubble.hide()
-        root.addWidget(self.speech_bubble)
-
-        self._bubble_timer = QTimer(self)
-        self._bubble_timer.setSingleShot(True)
-        self._bubble_timer.timeout.connect(self.speech_bubble.hide)
+        self.load_model(model_path or LUNAR_SIGIL_ID)
 
         # Mini input bar shown beneath Luna when the right Chat panel is collapsed
         self.mini_input_bar = QFrame()
@@ -1285,12 +1420,34 @@ class Live2DCharacterStage(QFrame):
             f"#stagePanel {{ background: #0e0e26; border: 2px solid {hex_color}; border-radius: 20px; }}"
         )
 
+    def _ensure_gl_canvas(self) -> Live2DCanvas | None:
+        if not _LIVE2D_AVAILABLE:
+            return None
+        if self.gl_canvas is None:
+            glc = Live2DCanvas(parent=self.canvas_frame)
+            glc.set_cursor_tracking(self._gl_canvas_kwargs["eye_tracking"])
+            glc.set_lip_sync_enabled(self._gl_canvas_kwargs["lip_sync"])
+            glc.set_accent_rgb(*_hex_to_rgb_f(self._accent))
+            glc.set_backdrop_enabled(self._backdrop_enabled)
+            glc.sig_interacted.connect(self._on_canvas_interacted)
+            glc.sig_model_loaded.connect(self._on_model_loaded)
+            glc.sig_model_error.connect(self._on_model_error)
+            self.canvas_stack.addWidget(glc)
+            self.gl_canvas = glc
+        return self.gl_canvas
+
+    def _all_canvases(self) -> list:
+        out = [self.sigil_canvas]
+        if self.gl_canvas is not None:
+            out.append(self.gl_canvas)
+        return out
+
     # ---------------- public API ----------------
     def set_accent(self, accent: str, accent2: str) -> None:
         self._accent = accent
         self._accent2 = accent2
-        if self.canvas is not None:
-            self.canvas.set_accent_rgb(*_hex_to_rgb_f(accent))
+        for c in self._all_canvases():
+            c.set_accent_rgb(*_hex_to_rgb_f(accent))
         if self._mode == "idle":
             self.status_dot.setStyleSheet(f"color: {accent}; font-size: 11px;")
             self._apply_border_color(accent)
@@ -1335,29 +1492,39 @@ class Live2DCharacterStage(QFrame):
             self.backdrop_btn.blockSignals(True)
             self.backdrop_btn.setChecked(enabled)
             self.backdrop_btn.blockSignals(False)
-        if self.canvas is not None:
-            self.canvas.set_backdrop_enabled(enabled)
+        for c in self._all_canvases():
+            c.set_backdrop_enabled(enabled)
 
-    def show_speech_snippet(self, text: str, duration_ms: int = 6500) -> None:
-        cleaned = " ".join((text or "").split())
-        if not cleaned:
+    def load_model(self, model_path: str | None) -> None:
+        if not model_path or is_lunar_sigil_path(model_path):
+            if self.gl_canvas is not None:
+                self.gl_canvas.set_active(False)
+            self.fallback_label.hide()
+            self.canvas_stack.show()
+            self.sigil_canvas.set_active(True)
+            self.canvas_stack.setCurrentWidget(self.sigil_canvas)
+            self.canvas = self.sigil_canvas
+            self.sigil_canvas.load_model(LUNAR_SIGIL_ID)
             return
-        if len(cleaned) > 130:
-            cleaned = cleaned[:127].rstrip() + "…"
-        self.speech_bubble.setText(f"“{cleaned}”")
-        self.speech_bubble.show()
-        self._bubble_timer.start(duration_ms)
-
-    def load_model(self, model_path: str) -> None:
-        if self.canvas is None:
+        if not os.path.exists(model_path):
+            self._on_model_error(f"Model file not found: {model_path}")
             return
+        glc = self._ensure_gl_canvas()
+        if glc is None:
+            self._on_model_error("live2d-py is not installed for .model3.json rigs.")
+            return
+        self.sigil_canvas.set_active(False)
         self.fallback_label.hide()
-        self.canvas.show()
-        self.canvas.load_model(model_path)
+        self.canvas_stack.show()
+        glc.set_active(True)
+        self.canvas_stack.setCurrentWidget(glc)
+        self.canvas = glc
+        glc.load_model(model_path)
 
     def set_eye_tracking(self, enabled: bool) -> None:
-        if self.canvas is not None:
-            self.canvas.set_cursor_tracking(enabled)
+        self._gl_canvas_kwargs["eye_tracking"] = bool(enabled)
+        for c in self._all_canvases():
+            c.set_cursor_tracking(bool(enabled))
 
     def set_idle_activities_enabled(self, enabled: bool) -> None:
         self.idle_activities_enabled = bool(enabled)
@@ -1367,8 +1534,9 @@ class Live2DCharacterStage(QFrame):
             self._activity_timer.stop()
 
     def set_lip_sync_enabled(self, enabled: bool) -> None:
-        if self.canvas is not None:
-            self.canvas.set_lip_sync_enabled(enabled)
+        self._gl_canvas_kwargs["lip_sync"] = bool(enabled)
+        for c in self._all_canvases():
+            c.set_lip_sync_enabled(bool(enabled))
 
     def start_lip_sync(self, envelope: list[float], fps: int = 30) -> None:
         if self.canvas is not None:
@@ -1386,6 +1554,9 @@ class Live2DCharacterStage(QFrame):
 
         if self.canvas is None:
             return
+
+        if hasattr(self.canvas, "set_mode_visual"):
+            self.canvas.set_mode_visual(mode)
 
         if mode == "idle":
             self._temp_activity_until = 0.0
@@ -1405,14 +1576,14 @@ class Live2DCharacterStage(QFrame):
             self.activity_label.setText("✦ Speaking ♪")
             self.canvas.set_ambient_target(0.0, 0.05)
             self._pick_expression_if_any(index=1, fadeout_ms=6000)
-            self.canvas.trigger_motion("TapBody", force=False)
+            self.canvas.trigger_semantic_motion("body", force=False)
         elif mode == "executing":
             self.canvas.set_accent_rgb(*_hex_to_rgb_f(color))
             self.canvas.set_aura_pulse(0.45)
             self.activity_label.setText("✦ Casting a spell…")
             self.canvas.set_ambient_target(0.15, 0.1)
             self._pick_expression_if_any(index=2, fadeout_ms=5000)
-            self.canvas.trigger_motion("TapBody", force=True)
+            self.canvas.trigger_semantic_motion("action", force=True)
         elif mode == "confirm":
             self.canvas.set_accent_rgb(*_hex_to_rgb_f(color))
             self.canvas.set_aura_pulse(0.6)
@@ -1423,17 +1594,15 @@ class Live2DCharacterStage(QFrame):
     def on_user_greeted(self, name: str) -> None:
         self._temp_activity_until = time.monotonic() + 8.0
         self.activity_label.setText(f"✦ Welcome back, {name}! ♡")
-        self.show_speech_snippet(f"Welcome back, {name}! ♡", duration_ms=6000)
         if self.canvas is not None:
             self.canvas.set_ambient_target(0.0, 0.08)
             self._pick_expression_if_any(index=0, fadeout_ms=6000)
-            self.canvas.trigger_motion("TapBody", force=True)
+            self.canvas.trigger_semantic_motion("greet", force=True)
 
     def shutdown(self) -> None:
         self._activity_timer.stop()
-        self._bubble_timer.stop()
-        if self.canvas is not None:
-            self.canvas.shutdown()
+        for c in self._all_canvases():
+            c.shutdown()
 
     # ---------------- internal slots ----------------
     def _on_backdrop_btn_toggled(self, checked: bool) -> None:
@@ -1442,7 +1611,6 @@ class Live2DCharacterStage(QFrame):
             self.canvas.set_backdrop_enabled(self._backdrop_enabled)
         self.sig_backdrop_toggled.emit(self._backdrop_enabled)
 
-    # ---------------- internal slots ----------------
     def _pick_expression_if_any(self, index: int, fadeout_ms: float = -1.0) -> None:
         if self.canvas is None:
             return
@@ -1452,42 +1620,41 @@ class Live2DCharacterStage(QFrame):
         self.canvas.set_expression(exprs[index % len(exprs)], fadeout_ms=fadeout_ms)
 
     def _on_model_loaded(self, model_path: str, _meta: dict) -> None:
-        name = Path(model_path).parent.name
-        self.model_tag.setText(name)
         self.fallback_label.hide()
-        if self.canvas is not None:
-            self.canvas.show()
-        self.activity_label.setText(f"✦ {name} is ready ♡")
+        self.canvas_stack.show()
+        if is_lunar_sigil_path(model_path):
+            self.model_tag.setText("Lunar Sigil")
+            self.activity_label.setText("✦ Lunar Sigil awakened ♡")
+        else:
+            name = Path(model_path).parent.name
+            self.model_tag.setText(name)
+            self.activity_label.setText(f"✦ {name} is ready ♡")
 
     def _on_model_error(self, message: str) -> None:
-        self.fallback_label.setText(f"Live2D model not loaded.\n{message}\n\nOpen Settings → Live2D Character to download or pick a model.")
+        self.fallback_label.setText(f"Character model not loaded.\n{message}\n\nOpen Settings → Live2D Character to download or pick a model.")
         self.fallback_label.show()
-        if self.canvas is not None:
-            self.canvas.hide()
+        self.canvas_stack.hide()
         self.activity_label.setText("✦ No model loaded")
 
     def _on_canvas_interacted(self, area: str) -> None:
         self._temp_activity_until = time.monotonic() + 6.0
         if "head" in area.lower():
             self.activity_label.setText("✦ Hehe~ ♡")
-            self.show_speech_snippet("Hehe~ ♡", duration_ms=4000)
             if self.canvas is not None:
                 self.canvas.set_random_expression(fadeout_ms=4500)
-                self.canvas.trigger_motion("TapBody", force=True)
+                self.canvas.trigger_semantic_motion("head", force=True)
         else:
             self.activity_label.setText("✦ Yes? Need something?")
-            self.show_speech_snippet("Yes? Need something?", duration_ms=4000)
             if self.canvas is not None:
-                self.canvas.trigger_motion("TapBody", force=True)
+                self.canvas.trigger_semantic_motion("body", force=True)
 
     def _on_emote(self) -> None:
         if self.canvas is None:
             return
         self._temp_activity_until = time.monotonic() + 6.0
         self.activity_label.setText("✦ Feeling magical ✨")
-        self.show_speech_snippet("✨ Feeling magical tonight!", duration_ms=4000)
         self.canvas.set_random_expression(fadeout_ms=5000)
-        self.canvas.trigger_motion(None, force=True)
+        self.canvas.trigger_semantic_motion("action", force=True)
 
     def _on_cycle_mood(self) -> None:
         if self.canvas is None:
@@ -1496,6 +1663,11 @@ class Live2DCharacterStage(QFrame):
         if name:
             self._temp_activity_until = time.monotonic() + 5.0
             self.activity_label.setText(f"✦ Mood: {name}")
+        else:
+            # Models without separate .exp3.json files cycle pleasant character motions instead
+            self._temp_activity_until = time.monotonic() + 5.0
+            self.canvas.trigger_semantic_motion("body", force=True)
+            self.activity_label.setText("✦ Mood shifted ♡")
 
     def _on_reset_view(self) -> None:
         if self.canvas is None:
@@ -1519,9 +1691,9 @@ class Live2DCharacterStage(QFrame):
             if self.canvas is not None:
                 self.canvas.set_ambient_target(*gaze)
                 if group == "TapBody" and random.random() < 0.65:
-                    self.canvas.trigger_motion("TapBody", force=False)
+                    self.canvas.trigger_semantic_motion("action", force=False)
                 else:
-                    self.canvas.trigger_motion("Idle", force=False)
+                    self.canvas.trigger_semantic_motion("idle", force=False)
                 if random.random() < 0.4:
                     self.canvas.set_random_expression(fadeout_ms=7000)
         self._schedule_next_activity(initial=False)
