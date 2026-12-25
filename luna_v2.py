@@ -12,11 +12,13 @@ to Luna.
 """
 
 import datetime
+import difflib
 import json
 import logging
 import os
 import platform
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -40,22 +42,36 @@ from PyQt6.QtWidgets import (
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
     QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
+
 # Import live2d_stage before piper/onnxruntime to avoid a Linux C++ symbol
 # conflict where onnxruntime loaded first causes live2d DetectVersion std::bad_alloc.
 from live2d_stage import (
     LIVE2D_MODELS_DIR,
     LUNAR_SIGIL_ID,
     Live2DCharacterStage,
+    _suppress_c_output,
     compute_rms_envelope,
     discover_live2d_models,
     ensure_starter_model,
     is_lunar_sigil_path,
+    parse_model_metadata,
 )
-from piper import PiperVoice
-from piper.download_voices import download_voice
+try:
+    from piper_tts import PiperVoice
+    from piper_tts.download_voices import download_voice
+except ImportError:
+    from piper import PiperVoice
+    from piper.download_voices import download_voice
 
 try:
     import cv2
+    if hasattr(cv2, "setLogLevel"):
+        try:
+            cv2.setLogLevel(0)
+        except Exception:
+            pass
     # opencv-python ships its own Qt plugins and points Qt at them, which breaks
     # PyQt6 on Linux ("could not load the Qt platform plugin xcb"). Undo that.
     os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
@@ -135,6 +151,10 @@ LIVE2D_LIP_SYNC = bool(_saved_settings.get("live2d_lip_sync", True))
 LIVE2D_VISIBLE = bool(_saved_settings.get("live2d_visible", True))
 LIVE2D_BACKDROP = bool(_saved_settings.get("live2d_backdrop", True))
 LIVE2D_COMPACT = bool(_saved_settings.get("live2d_compact", False))
+_raw_l2d_hidden = _saved_settings.get("live2d_hidden_parts")
+LIVE2D_HIDDEN_PARTS = dict(_raw_l2d_hidden) if isinstance(_raw_l2d_hidden, dict) else {}
+_raw_l2d_outfits = _saved_settings.get("live2d_outfits")
+LIVE2D_OUTFITS = dict(_raw_l2d_outfits) if isinstance(_raw_l2d_outfits, dict) else {}
 NAV_COLLAPSED = bool(_saved_settings.get("nav_collapsed", False))
 CHAT_COLLAPSED = bool(_saved_settings.get("chat_collapsed", False))
 CHAT_WIDTH = max(360, min(900, int(_saved_settings.get("chat_width", 480))))
@@ -151,7 +171,7 @@ FACE_RECOGNIZER_MODEL_URL = "https://github.com/opencv/opencv_zoo/raw/main/model
 # ------------------------------------------------------------
 _log_handler = RotatingFileHandler("luna.log", maxBytes=2_000_000, backupCount=3)
 _log_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
-logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
+logging.basicConfig(level=logging.INFO, handlers=[_log_handler], force=True)
 
 if not _CV2_AVAILABLE:
     logging.warning("OpenCV not installed — face detection disabled.")
@@ -208,7 +228,7 @@ LUNA_QUOTES = [
 def apply_settings(new_values: dict) -> None:
     """Persists Settings-page edits and updates the live in-memory config."""
     global GEMINI_API_KEY, WEATHER_API_KEY, HOME_CITY, USER_NAME, THEME_NAME, PIPER_VOICE_NAME
-    global LIVE2D_MODEL_PATH, LIVE2D_EYE_TRACKING, LIVE2D_IDLE_ACTIVITIES, LIVE2D_LIP_SYNC, LIVE2D_VISIBLE, LIVE2D_BACKDROP, LIVE2D_COMPACT
+    global LIVE2D_MODEL_PATH, LIVE2D_EYE_TRACKING, LIVE2D_IDLE_ACTIVITIES, LIVE2D_LIP_SYNC, LIVE2D_VISIBLE, LIVE2D_BACKDROP, LIVE2D_COMPACT, LIVE2D_HIDDEN_PARTS, LIVE2D_OUTFITS
     global NAV_COLLAPSED, CHAT_COLLAPSED, CHAT_WIDTH
     for key, value in new_values.items():
         if key == "gemini_api_key":
@@ -237,6 +257,10 @@ def apply_settings(new_values: dict) -> None:
             LIVE2D_BACKDROP = bool(value)
         elif key == "live2d_compact":
             LIVE2D_COMPACT = bool(value)
+        elif key == "live2d_hidden_parts":
+            LIVE2D_HIDDEN_PARTS = dict(value) if isinstance(value, dict) else {}
+        elif key == "live2d_outfits":
+            LIVE2D_OUTFITS = dict(value) if isinstance(value, dict) else {}
         elif key == "nav_collapsed":
             NAV_COLLAPSED = bool(value)
         elif key == "chat_collapsed":
@@ -901,11 +925,22 @@ class LunaApp(QMainWindow):
             return
         apply_settings({"live2d_model": model_path})
         self._refresh_live2d_model_combo(select_path=model_path)
+        mk = self._model_settings_key(model_path)
+        self.live2d_stage.set_outfit_mode(LIVE2D_OUTFITS.get(mk, "original"), reload_if_loaded=False)
+        self.live2d_stage.set_hidden_parts(LIVE2D_HIDDEN_PARTS.get(mk, []))
         self.live2d_stage.load_model(model_path)
+        self._refresh_live2d_accessory_toggles(model_path)
+        self._refresh_live2d_outfit_toggle(model_path)
         self.append_message("system", "✨ Live2D starter model (Mao) is ready!")
 
     def _style_mode_label(self, color):
         self.mode_status_label.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: bold;")
+
+    @staticmethod
+    def _model_settings_key(model_path) -> str:
+        if not model_path or is_lunar_sigil_path(model_path):
+            return ""
+        return Path(model_path).parent.name
 
     # ---------------- layout scaffolding ----------------
     def _resolve_initial_live2d_model(self):
@@ -945,10 +980,14 @@ class LunaApp(QMainWindow):
         stage_lay = QVBoxLayout(self.live2d_wrap)
         stage_lay.setContentsMargins(12, 16, 4, 16)
         stage_lay.setSpacing(0)
+        initial_model = self._resolve_initial_live2d_model()
         self.live2d_stage = Live2DCharacterStage(
-            model_path=self._resolve_initial_live2d_model(),
+            model_path=initial_model,
             accent=self.accent,
             accent2=self.accent2,
+            theme=THEME_NAME,
+            hidden_parts=LIVE2D_HIDDEN_PARTS.get(self._model_settings_key(initial_model), []),
+            outfit_mode=LIVE2D_OUTFITS.get(self._model_settings_key(initial_model), "original"),
             eye_tracking=LIVE2D_EYE_TRACKING,
             idle_activities=LIVE2D_IDLE_ACTIVITIES,
             lip_sync=LIVE2D_LIP_SYNC,
@@ -956,9 +995,6 @@ class LunaApp(QMainWindow):
             compact=False,
         )
         self.live2d_stage.sig_backdrop_toggled.connect(self._on_live2d_backdrop_changed)
-        self.live2d_stage.sig_quick_send.connect(self._handle_quick_send)
-        self.live2d_stage.sig_quick_mic.connect(self._handle_mic)
-        self.live2d_stage.sig_quick_mute.connect(mute_luna)
         stage_lay.addWidget(self.live2d_stage)
         self.main_splitter.addWidget(self.live2d_wrap)
 
@@ -996,17 +1032,11 @@ class LunaApp(QMainWindow):
                 self._saved_chat_width = w
                 apply_settings({"chat_width": w})
 
-    def _handle_quick_send(self, text):
-        text = (text or "").strip()
-        if not text:
-            return
-        self.append_message("user", text)
-        threading.Thread(target=process_command, args=(text.lower(),), daemon=True).start()
-
     def _apply_theme(self):
         QApplication.instance().setStyleSheet(build_stylesheet(self.accent, self.accent2))
         if hasattr(self, "live2d_stage"):
             self.live2d_stage.set_accent(self.accent, self.accent2)
+            self.live2d_stage.set_theme(THEME_NAME)
         if self.current_mode == "idle":
             self._style_mode_label(self.accent)
 
@@ -1242,7 +1272,6 @@ class LunaApp(QMainWindow):
             self.right_collapsed_strip.show()
             self.right_container.setFixedWidth(46)
             self.main_splitter.setSizes([max(420, total - 46), 46])
-            self.live2d_stage.set_mini_input_visible(True)
         else:
             self.right_collapsed_strip.hide()
             self.right_workspace.show()
@@ -1250,7 +1279,6 @@ class LunaApp(QMainWindow):
             self.right_container.setMaximumWidth(960)
             cw = max(360, min(self._saved_chat_width, total - 440))
             self.main_splitter.setSizes([max(440, total - cw), cw])
-            self.live2d_stage.set_mini_input_visible(False)
         if persist:
             apply_settings({"chat_collapsed": self._chat_collapsed})
 
@@ -1351,8 +1379,17 @@ class LunaApp(QMainWindow):
 
         greet_col = QVBoxLayout()
         greet_col.setSpacing(2)
+        greet_row = QHBoxLayout()
         self.greeting_label = self._label(f"Hello {USER_NAME}…  ♡", "greeting")
-        greet_col.addWidget(self.greeting_label)
+        greet_row.addWidget(self.greeting_label)
+        greet_row.addStretch(1)
+        self.home_clear_chat_btn = QPushButton("Clear")
+        self.home_clear_chat_btn.setObjectName("dangerLink")
+        self.home_clear_chat_btn.setToolTip("Clear chat history")
+        self.home_clear_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.home_clear_chat_btn.clicked.connect(self._confirm_clear_chat)
+        greet_row.addWidget(self.home_clear_chat_btn)
+        greet_col.addLayout(greet_row)
         self.quote_label = self._label("", "quote", wrap=True)
         greet_col.addWidget(self.quote_label)
         lay.addLayout(greet_col)
@@ -1394,7 +1431,16 @@ class LunaApp(QMainWindow):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 4, 0, 0)
         lay.setSpacing(10)
-        lay.addWidget(self._label("Chat History", "h1"))
+        header = QHBoxLayout()
+        header.addWidget(self._label("Chat History", "h1"))
+        header.addStretch(1)
+        self.chat_clear_btn = QPushButton("Clear Chat")
+        self.chat_clear_btn.setObjectName("danger")
+        self.chat_clear_btn.setToolTip("Clear all chat history")
+        self.chat_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chat_clear_btn.clicked.connect(self._confirm_clear_chat)
+        header.addWidget(self.chat_clear_btn)
+        lay.addLayout(header)
         wrap = QFrame()
         wrap.setObjectName("panel")
         wrap_lay = QVBoxLayout(wrap)
@@ -1448,7 +1494,7 @@ class LunaApp(QMainWindow):
     def _mic_worker(self):
         cmd = listen()
         if cmd:
-            process_command(cmd)
+            process_command(cmd, from_voice=True)
 
     # ---------------- Voice page ----------------
     def _build_voice_page(self):
@@ -1729,6 +1775,36 @@ class LunaApp(QMainWindow):
         self.cb_l2d_backdrop.toggled.connect(self._on_live2d_backdrop_toggled)
         l2d_box.addWidget(self.cb_l2d_backdrop)
 
+        self.l2d_accessories_wrap = QWidget()
+        acc_lay = QHBoxLayout(self.l2d_accessories_wrap)
+        acc_lay.setContentsMargins(0, 2, 0, 2)
+        acc_lay.setSpacing(12)
+        acc_caption = self._label("Accessories", "muted")
+        acc_caption.setFixedWidth(140)
+        acc_lay.addWidget(acc_caption)
+        self.l2d_accessories_checks_lay = QHBoxLayout()
+        self.l2d_accessories_checks_lay.setSpacing(16)
+        acc_lay.addLayout(self.l2d_accessories_checks_lay)
+        acc_lay.addStretch(1)
+        l2d_box.addWidget(self.l2d_accessories_wrap)
+        self.l2d_accessory_cbs = {}
+        self._refresh_live2d_accessory_toggles(self._resolve_initial_live2d_model())
+
+        self.l2d_outfit_wrap = QWidget()
+        outfit_lay = QHBoxLayout(self.l2d_outfit_wrap)
+        outfit_lay.setContentsMargins(0, 2, 0, 2)
+        outfit_lay.setSpacing(12)
+        outfit_caption = self._label("Outfit", "muted")
+        outfit_caption.setFixedWidth(140)
+        outfit_lay.addWidget(outfit_caption)
+        self.cb_l2d_gothic_outfit = QCheckBox("Gothic Theme Outfit (matches app theme)")
+        self.cb_l2d_gothic_outfit.toggled.connect(self._on_live2d_outfit_toggled)
+        outfit_lay.addWidget(self.cb_l2d_gothic_outfit)
+        outfit_lay.addStretch(1)
+        l2d_box.addWidget(self.l2d_outfit_wrap)
+        self._outfit_model_key = ""
+        self._refresh_live2d_outfit_toggle(self._resolve_initial_live2d_model())
+
         l2d_box.addWidget(self._label(
             f"Drop any Cubism 3/4 Live2D model folder into '{LIVE2D_MODELS_DIR}/' or click Browse to load your own Live2D model.",
             "muted", wrap=True,
@@ -1790,13 +1866,86 @@ class LunaApp(QMainWindow):
                     break
         self.live2d_model_combo.blockSignals(False)
 
+    def _refresh_live2d_accessory_toggles(self, model_path):
+        if not hasattr(self, "l2d_accessories_wrap"):
+            return
+        _clear_layout(self.l2d_accessories_checks_lay)
+        self.l2d_accessory_cbs = {}
+        if not model_path or is_lunar_sigil_path(model_path) or not os.path.exists(model_path):
+            self.l2d_accessories_wrap.hide()
+            return
+        parts = parse_model_metadata(model_path).get("toggleable_parts") or []
+        if not parts:
+            self.l2d_accessories_wrap.hide()
+            return
+        model_key = self._model_settings_key(model_path)
+        hidden = set(LIVE2D_HIDDEN_PARTS.get(model_key, []))
+        for item in parts:
+            part_id = item["part_id"]
+            cb = QCheckBox(item["label"])
+            cb.setChecked(part_id not in hidden)
+            cb.toggled.connect(
+                lambda checked, mk=model_key, pid=part_id: self._on_live2d_accessory_toggled(mk, pid, checked)
+            )
+            self.l2d_accessories_checks_lay.addWidget(cb)
+            self.l2d_accessory_cbs[item["key"]] = cb
+        self.l2d_accessories_wrap.show()
+
+    def _on_live2d_accessory_toggled(self, model_key: str, part_id: str, visible: bool):
+        if not model_key:
+            return
+        updated = {k: list(v) for k, v in LIVE2D_HIDDEN_PARTS.items() if isinstance(v, list)}
+        current = list(updated.get(model_key, []))
+        if visible:
+            current = [p for p in current if p != part_id]
+        elif part_id not in current:
+            current.append(part_id)
+        if current:
+            updated[model_key] = current
+        else:
+            updated.pop(model_key, None)
+        apply_settings({"live2d_hidden_parts": updated})
+        self.live2d_stage.set_part_visible(part_id, visible)
+
+    def _refresh_live2d_outfit_toggle(self, model_path):
+        if not hasattr(self, "l2d_outfit_wrap"):
+            return
+        model_key = self._model_settings_key(model_path)
+        self._outfit_model_key = model_key
+        if (
+            not model_path
+            or is_lunar_sigil_path(model_path)
+            or not os.path.exists(model_path)
+            or not parse_model_metadata(model_path).get("has_gothic_outfit")
+        ):
+            self.l2d_outfit_wrap.hide()
+            return
+        self.cb_l2d_gothic_outfit.blockSignals(True)
+        self.cb_l2d_gothic_outfit.setChecked(LIVE2D_OUTFITS.get(model_key, "original") == "gothic")
+        self.cb_l2d_gothic_outfit.blockSignals(False)
+        self.l2d_outfit_wrap.show()
+
+    def _on_live2d_outfit_toggled(self, checked: bool):
+        if not self._outfit_model_key:
+            return
+        mode = "gothic" if checked else "original"
+        updated = dict(LIVE2D_OUTFITS)
+        updated[self._outfit_model_key] = mode
+        apply_settings({"live2d_outfits": updated})
+        self.live2d_stage.set_outfit_mode(mode)
+
     def _on_live2d_model_selected(self, index):
         if index < 0:
             return
         path = self.live2d_model_combo.itemData(index)
         if path and (is_lunar_sigil_path(path) or os.path.exists(path)):
             apply_settings({"live2d_model": path})
+            mk = self._model_settings_key(path)
+            self.live2d_stage.set_outfit_mode(LIVE2D_OUTFITS.get(mk, "original"), reload_if_loaded=False)
+            self.live2d_stage.set_hidden_parts(LIVE2D_HIDDEN_PARTS.get(mk, []))
             self.live2d_stage.load_model(path)
+            self._refresh_live2d_accessory_toggles(path)
+            self._refresh_live2d_outfit_toggle(path)
 
     def _browse_live2d_model(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -1806,7 +1955,12 @@ class LunaApp(QMainWindow):
             resolved = str(Path(path).resolve())
             apply_settings({"live2d_model": resolved})
             self._refresh_live2d_model_combo(select_path=resolved)
+            mk = self._model_settings_key(resolved)
+            self.live2d_stage.set_outfit_mode(LIVE2D_OUTFITS.get(mk, "original"), reload_if_loaded=False)
+            self.live2d_stage.set_hidden_parts(LIVE2D_HIDDEN_PARTS.get(mk, []))
             self.live2d_stage.load_model(resolved)
+            self._refresh_live2d_accessory_toggles(resolved)
+            self._refresh_live2d_outfit_toggle(resolved)
 
     def _download_starter_live2d(self):
         self.live2d_dl_btn.setEnabled(False)
@@ -2042,6 +2196,41 @@ class LunaApp(QMainWindow):
         lay.addLayout(row)
         dlg.exec()
 
+    def _confirm_clear_chat(self):
+        if not self.chat_history:
+            return
+        dlg = self._make_dialog("Clear Chat History", 340, 160)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 24, 16, 16)
+        lay.addWidget(self._label(
+            "Clear all chat history? This cannot be undone.", wrap=True, align=Qt.AlignmentFlag.AlignCenter,
+        ))
+        lay.addStretch(1)
+
+        def confirm():
+            dlg.accept()
+            self._clear_chat_history()
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        yes_btn = QPushButton("Clear History")
+        yes_btn.setObjectName("danger")
+        yes_btn.clicked.connect(confirm)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(dlg.reject)
+        row.addWidget(yes_btn)
+        row.addWidget(cancel_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        dlg.exec()
+
+    def _clear_chat_history(self):
+        self.chat_history.clear()
+        save_json(CHAT_HISTORY_PATH, [])
+        self.home_chat_view.set_history([])
+        self.chat_page_view.set_history([])
+        self.update_overview()
+
     def closeEvent(self, event):
         global _app_running
         self._closed = True
@@ -2058,6 +2247,27 @@ class LunaApp(QMainWindow):
 # ------------------------------------------------------------
 # Speak / listen
 # ------------------------------------------------------------
+_interaction_ctx = threading.local()
+_last_spoken_text = ""
+_last_speech_end_time = 0.0
+
+
+def _normalize_speech_text(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9\s]", "", text.lower()).split())
+
+
+def _is_self_echo(heard: str) -> bool:
+    if not _last_spoken_text or (time.monotonic() - _last_speech_end_time) > 6.0:
+        return False
+    heard_norm = _normalize_speech_text(heard)
+    spoken_norm = _normalize_speech_text(_last_spoken_text)
+    if not heard_norm or not spoken_norm:
+        return False
+    if difflib.SequenceMatcher(None, heard_norm, spoken_norm).ratio() >= 0.72:
+        return True
+    return len(heard_norm) >= 8 and heard_norm in spoken_norm
+
+
 def mute_luna():
     _stop_speech_flag.set()
     if app:
@@ -2066,17 +2276,20 @@ def mute_luna():
         app.set_status("✦ Idle ✦")
 
 
-def speak(text: str):
+def speak(text: str, log_to_chat: bool | None = None):
     """Speak without blocking the UI. Completion is signalled via
     speech_done_event and awaited from the calling thread, not the main
     thread, so the UI stays responsive while speech plays."""
     speech_done_event.clear()
+    should_log = getattr(_interaction_ctx, "log_to_chat", False) if log_to_chat is None else log_to_chat
     if app:
         app.set_mode("speaking")
         app.set_status("✦ Speaking ✦")
-        app.append_message("luna", text)
+        if should_log:
+            app.append_message("luna", text)
 
     def run_speech_task():
+        global _last_spoken_text, _last_speech_end_time
         _stop_speech_flag.clear()
         wav_path = None
         proc = None
@@ -2118,6 +2331,9 @@ def speak(text: str):
                     os.remove(wav_path)
                 except Exception:
                     pass
+            if proc is not None:
+                _last_spoken_text = text
+                _last_speech_end_time = time.monotonic()
             speech_done_event.set()
 
     threading.Thread(target=run_speech_task, daemon=True).start()
@@ -2130,20 +2346,27 @@ def speak(text: str):
 _mic_lock = threading.Lock()
 
 
-def listen(timeout: int = 6, phrase_limit: int = 12) -> str:
+def listen(timeout: int = 6, phrase_limit: int = 12, announce_errors: bool = True) -> str:
     if not _mic_lock.acquire(blocking=False):
         return ""
 
     audio = None
     try:
+        if _last_speech_end_time > 0:
+            cooldown = 0.6 - (time.monotonic() - _last_speech_end_time)
+            if cooldown > 0:
+                time.sleep(cooldown)
+
         if app:
             app.set_mode("listening")
             app.set_status("✦ Listening ✦")
 
         recognizer = sr.Recognizer()
         try:
-            mic = sr.Microphone()
-            with mic as source:
+            with _suppress_c_output(stderr=True):
+                mic = sr.Microphone()
+                source = mic.__enter__()
+            try:
                 recognizer.adjust_for_ambient_noise(source, duration=0.5)
                 try:
                     audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=phrase_limit)
@@ -2152,12 +2375,14 @@ def listen(timeout: int = 6, phrase_limit: int = 12) -> str:
                         app.set_mode("idle")
                         app.set_status("✦ Idle ✦")
                     return ""
+            finally:
+                with _suppress_c_output(stderr=True):
+                    mic.__exit__(None, None, None)
         except (OSError, AttributeError) as e:
             logging.error(f"Microphone unavailable: {e}")
             if app:
-                app.append_message("error", "Microphone not found — use the text input below.")
                 app.set_mode("idle")
-                app.set_status("✦ Idle ✦")
+                app.set_status("✦ No Microphone ✦")
             return ""
     finally:
         _mic_lock.release()
@@ -2171,29 +2396,39 @@ def listen(timeout: int = 6, phrase_limit: int = 12) -> str:
 
     try:
         command = recognizer.recognize_google(audio)
+        if _is_self_echo(command):
+            logging.info(f"Ignored self-echo: {command}")
+            if app:
+                app.set_mode("idle")
+                app.set_status("✦ Idle ✦")
+            return ""
         logging.info(f"Voice command: {command}")
-        if app:
-            app.append_message("user", command)
         return command.lower()
     except sr.UnknownValueError:
-        speak("Sorry, I didn't catch that.")
+        if announce_errors:
+            speak("Sorry, I didn't catch that.", log_to_chat=False)
+        elif app:
+            app.set_mode("idle")
+            app.set_status("✦ Idle ✦")
         return ""
     except sr.RequestError as e:
         logging.error(f"Speech recognition API error: {e}")
-        speak("Network error. Please try again.")
+        if announce_errors:
+            speak("Network error. Please try again.", log_to_chat=False)
+        elif app:
+            app.set_mode("idle")
+            app.set_status("✦ Idle ✦")
         return ""
 
 
 def voice_loop():
     """Background continuous listening loop, toggled by the Voice Chat quick action."""
-    if app:
-        app.append_message("system", "🎙 Voice chat activated — listening…")
     while app and app.voice_listen_active and _app_running:
-        command = listen()
+        command = listen(announce_errors=False)
         if not _app_running or not (app and app.voice_listen_active):
             break
         if command:
-            if not process_command(command):
+            if not process_command(command, from_voice=True):
                 if app:
                     app.voice_listen_active = False
                     app.set_voice_chat_active(False)
@@ -2458,7 +2693,7 @@ def handle_confirmation(response: str) -> bool:
 # ------------------------------------------------------------
 # Gemini (general Q&A) — uses saved Memories as extra context
 # ------------------------------------------------------------
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_SYSTEM_PROMPT = (
     "You are Luna, a friendly and concise voice assistant. "
     "Reply in 1-3 short sentences suitable for text-to-speech. "
@@ -2492,12 +2727,17 @@ def ask_gemini(question: str) -> str:
         if candidates:
             parts = candidates[0].get("content", {}).get("parts", [])
             for part in parts:
-                if "text" in part:
+                if "text" in part and not part.get("thought"):
                     return part["text"].strip()
         if data.get("error"):
             logging.error(f"Gemini API error: {data['error']}")
-            if data["error"].get("code") == 429:
+            code = data["error"].get("code")
+            if code == 429:
                 return "I've hit my free-tier request limit for now — please try again in a minute."
+            if code in (400, 403):
+                return "My Gemini API key appears invalid or unauthorized — please check it on the Settings page."
+            if code == 404:
+                return "The configured Gemini model is currently unavailable."
         return "I couldn't generate a response right now."
     except Exception as e:
         logging.error(f"Gemini API error: {e}")
@@ -2699,63 +2939,68 @@ def _handle_forget_face_command():
 # ------------------------------------------------------------
 # Command processing
 # ------------------------------------------------------------
-def process_command(command: str) -> bool:
+def process_command(command: str, from_voice: bool = False) -> bool:
     """Handles a text or voice command. Returns False if the assistant
     should exit."""
     if not command:
         return True
 
-    if _pending_system_action is not None:
-        if handle_confirmation(command):
-            return True
+    prev_log = getattr(_interaction_ctx, "log_to_chat", False)
+    _interaction_ctx.log_to_chat = not from_voice
+    try:
+        if _pending_system_action is not None:
+            if handle_confirmation(command):
+                return True
 
-    if "who are you" in command or "your name" in command:
-        speak(
-            "I'm Luna, your mystical virtual assistant! "
-            "I can tell you the time, date, weather, play videos, browse the web, "
-            "recognise faces, remember things about you, and answer almost any question "
-            "thanks to my AI brain. How can I help you today?"
-        )
-    elif "who am i" in command or "do you know me" in command or "recognise me" in command:
-        _handle_who_am_i()
-    elif "remember my face" in command or "learn my face" in command:
-        _handle_learn_face_command()
-    elif "forget me" in command or "forget my face" in command:
-        _handle_forget_face_command()
-    elif "time" in command:
-        get_time()
-    elif "date" in command:
-        get_date()
-    elif "joke" in command:
-        tell_joke()
-    elif "weather" in command:
-        speak("Which city would you like the weather for?")
-        city = listen()
-        if city:
-            get_weather(city)
-    elif "location" in command:
-        speak("Let me check your configured location.")
-        get_location()
-    elif "am i online" in command or "internet" in command:
-        tell_online_status()
-    elif "play" in command:
-        play_video(command)
-    elif any(w in command for w in ["shutdown", "restart", "sleep", "hibernate"]):
-        perform_system_action(command)
-    elif command.startswith(("open", "search")):
-        perform_web_browsing(command)
-    elif any(w in command for w in ["exit", "bye", "goodbye", "see you"]):
-        speak("Goodbye! May the stars guide your path.")
-        return False
-    else:
-        # Covers "what is/who is/tell about" plus anything else — the LLM
-        # answers these better than a canned web-search summary would.
-        if app:
-            app.set_mode("executing")
-            app.set_status("✦ Thinking ✦")
-        speak(ask_gemini(command))
+        if "who are you" in command or "your name" in command:
+            speak(
+                "I'm Luna, your mystical virtual assistant! "
+                "I can tell you the time, date, weather, play videos, browse the web, "
+                "recognise faces, remember things about you, and answer almost any question "
+                "thanks to my AI brain. How can I help you today?"
+            )
+        elif "who am i" in command or "do you know me" in command or "recognise me" in command:
+            _handle_who_am_i()
+        elif "remember my face" in command or "learn my face" in command:
+            _handle_learn_face_command()
+        elif "forget me" in command or "forget my face" in command:
+            _handle_forget_face_command()
+        elif "time" in command:
+            get_time()
+        elif "date" in command:
+            get_date()
+        elif "joke" in command:
+            tell_joke()
+        elif "weather" in command:
+            speak("Which city would you like the weather for?")
+            city = listen()
+            if city:
+                get_weather(city)
+        elif "location" in command:
+            speak("Let me check your configured location.")
+            get_location()
+        elif "am i online" in command or "internet" in command:
+            tell_online_status()
+        elif "play" in command:
+            play_video(command)
+        elif any(w in command for w in ["shutdown", "restart", "sleep", "hibernate"]):
+            perform_system_action(command)
+        elif command.startswith(("open", "search")):
+            perform_web_browsing(command)
+        elif any(w in command for w in ["exit", "bye", "goodbye", "see you"]):
+            speak("Goodbye! May the stars guide your path.")
+            return False
+        else:
+            # Covers "what is/who is/tell about" plus anything else — the LLM
+            # answers these better than a canned web-search summary would.
+            if app:
+                app.set_mode("executing")
+                app.set_status("✦ Thinking ✦")
+            speak(ask_gemini(command))
 
-    return True
+        return True
+    finally:
+        _interaction_ctx.log_to_chat = prev_log
 
 
 # ------------------------------------------------------------
