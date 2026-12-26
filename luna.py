@@ -23,8 +23,12 @@ import pyjokes
 import requests
 import speech_recognition as sr
 from PIL import Image, ImageDraw, ImageTk
-from piper import PiperVoice
-from piper.download_voices import download_voice
+try:
+    from piper_tts import PiperVoice
+    from piper_tts.download_voices import download_voice
+except ImportError:
+    from piper import PiperVoice
+    from piper.download_voices import download_voice
 
 try:
     import cv2
@@ -976,7 +980,7 @@ def handle_confirmation(response: str) -> bool:
     return False
 
 
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_SYSTEM_PROMPT = (
     "You are Luna, a friendly and concise voice assistant. "
     "Reply in 1-3 short sentences suitable for text-to-speech. "
@@ -1006,12 +1010,17 @@ def ask_gemini(question: str) -> str:
         if candidates:
             parts = candidates[0].get("content", {}).get("parts", [])
             for part in parts:
-                if "text" in part:
+                if "text" in part and not part.get("thought"):
                     return part["text"].strip()
         if data.get("error"):
             logging.error(f"Gemini API error: {data['error']}")
-            if data["error"].get("code") == 429:
+            code = data["error"].get("code")
+            if code == 429:
                 return "I've hit my free-tier request limit for now — please try again in a minute."
+            if code in (400, 403):
+                return "My Gemini API key appears invalid or unauthorized — please check it on the Settings page."
+            if code == 404:
+                return "The configured Gemini model is currently unavailable."
         return "I couldn't generate a response right now."
     except Exception as e:
         logging.error(f"Gemini API error: {e}")

@@ -35,6 +35,12 @@ from PyQt6.QtWidgets import QWidget
 
 LUNAR_SIGIL_ID = "__lunar_sigil__"
 _BACKDROP_FILES = ("gothic_moonlit_rose_balcony.png", "luna_banner.png")
+THEME_BACKDROP_FILES: dict[str, str] = {
+    "amethyst": "gothic_moonlit_rose_balcony.png",
+    "crimson": "crimson_moon_gothic_balcony.png",
+    "emerald": "emerald_moonlit_gothic_castle.png",
+    "frost": "frostlit_gothic_moonlit_balcony.png",
+}
 _MASCOT_FILE = "luna_mascot.png"
 _MASCOT_BG_RGB = (14.0, 11.0, 32.0)
 
@@ -92,13 +98,22 @@ def _qcolor(rgb: tuple[float, float, float], alpha: float) -> QColor:
     )
 
 
-def _find_backdrop_path() -> Path | None:
+def find_backdrop_path(theme: str | None = None) -> Path | None:
     assets_dir = Path(__file__).resolve().parent / "assets"
+    if theme:
+        fname = THEME_BACKDROP_FILES.get(str(theme).strip().lower())
+        if fname:
+            p = assets_dir / fname
+            if p.exists():
+                return p
     for fname in _BACKDROP_FILES:
         p = assets_dir / fname
         if p.exists():
             return p
     return None
+
+
+_find_backdrop_path = find_backdrop_path
 
 
 def _find_mascot_path() -> Path | None:
@@ -242,9 +257,10 @@ class LunarSigilCanvas(QWidget):
         self._last_ts = time.monotonic()
 
         # Backdrop cache
+        self._theme_name: str = "amethyst"
         self._backdrop_enabled = True
         self._backdrop_src: QPixmap | None = None
-        bp = _find_backdrop_path()
+        bp = find_backdrop_path(self._theme_name)
         if bp is not None:
             pm = QPixmap(str(bp))
             if not pm.isNull():
@@ -252,13 +268,8 @@ class LunarSigilCanvas(QWidget):
         self._backdrop_cache: QPixmap | None = None
         self._backdrop_cache_size: tuple[int, int] = (0, 0)
 
-        # Optional center mascot bust (seamless deep midnight-indigo background)
+        # Use the procedural crescent moon & celestial star-gem centerpiece (no mascot bust)
         self._mascot_src: QPixmap | None = None
-        mp = _find_mascot_path()
-        if mp is not None:
-            mpm = QPixmap(str(mp))
-            if not mpm.isNull():
-                self._mascot_src = mpm
         self._mascot_cache: QPixmap | None = None
         self._mascot_cache_diam: int = 0
 
@@ -395,6 +406,20 @@ class LunarSigilCanvas(QWidget):
     def set_ambient_target(self, x: float, y: float) -> None:
         # No-op: Arcane Lunar Sigil stays grounded in the center
         self._ambient_target = (0.0, 0.0)
+
+    def set_theme(self, theme: str) -> None:
+        key = (theme or "amethyst").strip().lower()
+        if key == self._theme_name and self._backdrop_src is not None:
+            return
+        self._theme_name = key
+        bp = find_backdrop_path(key)
+        if bp is not None:
+            pm = QPixmap(str(bp))
+            if not pm.isNull():
+                self._backdrop_src = pm
+        self._backdrop_cache = None
+        self._backdrop_cache_size = (0, 0)
+        self.update()
 
     def set_backdrop_enabled(self, enabled: bool) -> None:
         self._backdrop_enabled = bool(enabled)

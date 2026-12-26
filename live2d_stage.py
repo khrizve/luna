@@ -18,8 +18,12 @@ import logging
 import math
 import os
 import random
+import sys
+import tempfile
+import threading
 import time
 import wave
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -28,10 +32,10 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCursor
 from PyQt6.QtOpenGLWidgets import QOpenGLWidget
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout,
+    QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout,
 )
 
-from lunar_sigil import LUNAR_SIGIL_ID, LunarSigilCanvas, is_lunar_sigil_path
+from lunar_sigil import LUNAR_SIGIL_ID, LunarSigilCanvas, find_backdrop_path, is_lunar_sigil_path
 
 try:
     import numpy as np
@@ -48,8 +52,53 @@ except Exception:
     _PILImage = None
     _BACKDROP_GL_AVAILABLE = False
 
+_stdio_lock = threading.Lock()
+
+
+@contextmanager
+def _suppress_c_output(stdout: bool = False, stderr: bool = False):
+    with _stdio_lock:
+        saved = {}
+        devnull_fd = None
+        try:
+            if stdout:
+                sys.stdout.flush()
+            if stderr:
+                sys.stderr.flush()
+            devnull_fd = os.open(os.devnull, os.O_WRONLY)
+            for flag, fd in ((stdout, 1), (stderr, 2)):
+                if flag:
+                    saved[fd] = os.dup(fd)
+                    os.dup2(devnull_fd, fd)
+        except OSError:
+            pass
+        try:
+            yield
+        finally:
+            try:
+                if stdout:
+                    sys.stdout.flush()
+                if stderr:
+                    sys.stderr.flush()
+            except OSError:
+                pass
+            for fd, orig in saved.items():
+                try:
+                    os.dup2(orig, fd)
+                    os.close(orig)
+                except OSError:
+                    pass
+            if devnull_fd is not None:
+                try:
+                    os.close(devnull_fd)
+                except OSError:
+                    pass
+
+
 try:
-    import live2d
+    with _suppress_c_output(stdout=True, stderr=True):
+        import live2d
+    live2d.enableLog(False)
     _LIVE2D_AVAILABLE = True
 except Exception as _exc:
     live2d = None
@@ -188,15 +237,9 @@ def _hex_to_rgb_f(hex_color: str) -> tuple[float, float, float]:
         return (0.58, 0.44, 0.86)
 
 
-def _find_backdrop_image() -> str | None:
-    assets_dir = Path("assets")
-    if not assets_dir.exists():
-        return None
-    for name in _BACKDROP_FILES:
-        p = assets_dir / name
-        if p.exists():
-            return str(p.resolve())
-    return None
+def _find_backdrop_image(theme: str | None = None) -> str | None:
+    p = find_backdrop_path(theme)
+    return str(p.resolve()) if p is not None else None
 
 
 class _BackdropRenderer:
@@ -211,6 +254,14 @@ class _BackdropRenderer:
         self._pos_loc = -1
         self._uniforms: dict[str, int] = {}
         self._start_ts = time.monotonic()
+        self._theme_name: str = "amethyst"
+        self._dirty_tex: bool = False
+
+    def set_theme(self, theme: str) -> None:
+        key = (theme or "amethyst").strip().lower()
+        if key != self._theme_name:
+            self._theme_name = key
+            self._dirty_tex = True
 
     def init_gl(self) -> bool:
         if not _BACKDROP_GL_AVAILABLE:
@@ -265,10 +316,14 @@ class _BackdropRenderer:
             return False
 
     def _load_banner_texture(self) -> None:
-        img_path = _find_backdrop_image()
+        img_path = _find_backdrop_image(self._theme_name)
         if not img_path or _PILImage is None:
+            self._dirty_tex = False
             return
         try:
+            if self._tex:
+                _GL.glDeleteTextures(1, [self._tex])
+                self._tex = 0
             img = _PILImage.open(img_path).convert("RGB")
             # Keep portrait backdrops crisp up to 2048px
             max_dim = 2048
@@ -290,10 +345,14 @@ class _BackdropRenderer:
         except Exception as e:
             logging.debug(f"Backdrop texture load failed: {e}")
             self._has_tex = False
+        finally:
+            self._dirty_tex = False
 
     def draw(self, width: int, height: int, accent_rgb: tuple[float, float, float], pulse: float, use_banner: bool) -> None:
         if not self._program or not self._vbo or width <= 0 or height <= 0:
             return
+        if self._dirty_tex:
+            self._load_banner_texture()
         import ctypes
         try:
             _GL.glDisable(_GL.GL_DEPTH_TEST)
@@ -313,7 +372,7 @@ class _BackdropRenderer:
                 uv_sx = 1.0
                 uv_sy = tex_aspect / win_aspect
                 uv_ox = 0.0
-                uv_oy = (1.0 - uv_sy) * 0.5
+                uv_oy = (1.0 - uv_sy) * 0.82
 
             _GL.glActiveTexture(_GL.GL_TEXTURE0)
             _GL.glBindTexture(_GL.GL_TEXTURE_2D, self._tex if self._has_tex else 0)
@@ -383,6 +442,51 @@ _NIGHT_ACTIVITIES = [
     ("Resting by the lamp…", "Idle", (0.2, -0.1)),
 ]
 
+_PROCEDURAL_EXPRESSION_NAMES = (
+    "curious", "happy", "playful", "surprised", "shy", "wink", "sleepy",
+)
+_PROCEDURAL_EXPRESSIONS: dict[str, dict[str, float]] = {
+    "curious": {
+        "ParamBrowLY": 0.45, "ParamBrowRY": -0.15,
+        "ParamBrowLAngle": 0.20, "ParamBrowRAngle": -0.20,
+        "ParamMouthForm": 0.20,
+    },
+    "happy": {
+        "ParamEyeLSmile": 0.85, "ParamEyeRSmile": 0.85,
+        "ParamMouthForm": 0.90, "ParamCheek": 0.35,
+        "ParamBrowLY": 0.25, "ParamBrowRY": 0.25,
+    },
+    "playful": {
+        "ParamEyeLSmile": 0.65, "ParamEyeRSmile": 0.65,
+        "ParamMouthForm": 0.75, "ParamMouthOpenY": 0.22,
+        "ParamCheek": 0.55, "ParamBrowLY": 0.30, "ParamBrowRY": -0.10,
+    },
+    "surprised": {
+        "ParamBrowLY": 0.85, "ParamBrowRY": 0.85,
+        "ParamMouthForm": -0.20, "ParamMouthOpenY": 0.45,
+        "ParamEyeLOpen": 1.0, "ParamEyeROpen": 1.0,
+    },
+    "shy": {
+        "ParamCheek": 1.0, "ParamEyeLSmile": 0.45, "ParamEyeRSmile": 0.45,
+        "ParamBrowLY": -0.20, "ParamBrowRY": -0.20,
+        "ParamBrowLAngle": 0.45, "ParamBrowRAngle": 0.45,
+        "ParamMouthForm": 0.35,
+    },
+    "wink": {
+        "ParamEyeROpen": 0.0, "ParamEyeLSmile": 0.60, "ParamEyeRSmile": 1.0,
+        "ParamMouthForm": 0.85, "ParamCheek": 0.45,
+        "ParamBrowRY": -0.25, "ParamBrowLY": 0.20,
+    },
+    "sleepy": {
+        "ParamEyeLOpen": 0.45, "ParamEyeROpen": 0.45,
+        "ParamBrowLY": -0.35, "ParamBrowRY": -0.35,
+        "ParamMouthForm": -0.15,
+    },
+}
+_PROCEDURAL_EXPR_PARAM_IDS = tuple(sorted({
+    pid for preset in _PROCEDURAL_EXPRESSIONS.values() for pid in preset
+}))
+
 # Module-level flag so live2d.init() / glInit() are managed cleanly across widgets.
 _live2d_initialized = False
 _live2d_gl_ready = False
@@ -445,15 +549,70 @@ def discover_live2d_models(models_dir: str = LIVE2D_MODELS_DIR) -> list[dict]:
     return found
 
 
+_ACCESSORY_PART_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("tails", "Tails", ("尻尾", "しっぽ", "tail", "sipo")),
+    ("glasses", "Glasses", ("メガネ", "眼鏡", "めがね", "glass")),
+    ("ears", "Ears", ("ケモミミ", "けもみみ", "獣耳", "狐耳", "猫耳", "犬耳", "兎耳", "kemonomimi", "animal_ear", "fox_ear", "cat_ear", "bunny_ear")),
+)
+
+
+def resolve_outfit_texture(model_json_path: str | None, outfit_mode: str, theme: str) -> str | None:
+    if str(outfit_mode).strip().lower() != "gothic" or not model_json_path:
+        return None
+    outfits_dir = Path(model_json_path).parent / "outfits"
+    if not outfits_dir.is_dir():
+        return None
+    tkey = (theme or "amethyst").strip().lower()
+    for candidate in (outfits_dir / f"gothic_{tkey}.png", outfits_dir / "gothic_amethyst.png"):
+        if candidate.is_file():
+            return str(candidate.resolve())
+    found = sorted(outfits_dir.glob("gothic_*.png"))
+    return str(found[0].resolve()) if found else None
+
+
+def _write_temp_outfit_model_json(model_json_path: str, texture_path: str) -> str:
+    base = Path(model_json_path).resolve().parent
+    with open(model_json_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    def _abs(val: str) -> str:
+        p = Path(val)
+        return str(p if p.is_absolute() else (base / p).resolve())
+
+    refs = data.get("FileReferences") or {}
+    for key in ("Moc", "Physics", "DisplayInfo", "Pose", "UserData"):
+        if isinstance(refs.get(key), str) and refs[key]:
+            refs[key] = _abs(refs[key])
+    if isinstance(refs.get("Expressions"), list):
+        for expr in refs["Expressions"]:
+            if isinstance(expr, dict) and isinstance(expr.get("File"), str) and expr["File"]:
+                expr["File"] = _abs(expr["File"])
+    if isinstance(refs.get("Motions"), dict):
+        for items in refs["Motions"].values():
+            if isinstance(items, list):
+                for m in items:
+                    if isinstance(m, dict) and isinstance(m.get("File"), str) and m["File"]:
+                        m["File"] = _abs(m["File"])
+    refs["Textures"] = [str(Path(texture_path).resolve())]
+    data["FileReferences"] = refs
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+        json.dump(data, tmp)
+        return tmp.name
+
+
 def parse_model_metadata(model_json_path: str) -> dict:
     """Parse a Cubism 3/4 .model3.json file for lip-sync IDs, expressions, motions, hit areas."""
     meta = {
         "lip_sync_ids": ["ParamMouthOpenY", "ParamA"],
+        "eye_blink_ids": [],
         "expressions": [],
         "motions": {},
         "motion_lookup": {},
         "hit_areas": [],
         "hidden_parts": [],
+        "toggleable_parts": [],
+        "has_gothic_outfit": False,
         "scale": None,
         "offset_y": None,
     }
@@ -467,7 +626,8 @@ def parse_model_metadata(model_json_path: str) -> dict:
     for grp in data.get("Groups", []) or []:
         if grp.get("Name") == "LipSync" and grp.get("Ids"):
             meta["lip_sync_ids"] = list(grp["Ids"])
-            break
+        elif grp.get("Name") == "EyeBlink" and grp.get("Ids"):
+            meta["eye_blink_ids"] = list(grp["Ids"])
 
     refs = data.get("FileReferences", {}) or {}
     meta["expressions"] = [
@@ -505,6 +665,28 @@ def parse_model_metadata(model_json_path: str) -> dict:
     meta["hit_areas"] = [
         h.get("Name", "") for h in (data.get("HitAreas") or []) if isinstance(h, dict) and h.get("Name")
     ]
+    cdi_rel = refs.get("DisplayInfo")
+    if isinstance(cdi_rel, str) and cdi_rel:
+        cdi_path = Path(model_json_path).parent / cdi_rel
+        if cdi_path.exists():
+            try:
+                with open(cdi_path, "r", encoding="utf-8") as f:
+                    cdi = json.load(f)
+                seen_keys: set[str] = set()
+                for part in cdi.get("Parts") or []:
+                    if not isinstance(part, dict) or not part.get("Id"):
+                        continue
+                    hay = f"{part.get('Name', '')} {part.get('Id', '')}".lower()
+                    for key, label, tokens in _ACCESSORY_PART_RULES:
+                        if key not in seen_keys and any(tok in hay for tok in tokens):
+                            seen_keys.add(key)
+                            meta["toggleable_parts"].append({
+                                "key": key,
+                                "label": label,
+                                "part_id": str(part["Id"]),
+                            })
+            except Exception as e:
+                logging.debug(f"Failed parsing DisplayInfo {cdi_path}: {e}")
     overrides_path = Path(model_json_path).parent / "luna_overrides.json"
     if overrides_path.exists():
         try:
@@ -518,6 +700,7 @@ def parse_model_metadata(model_json_path: str) -> dict:
                 meta["offset_y"] = float(ov["offset_y"])
         except Exception as e:
             logging.debug(f"Failed reading {overrides_path}: {e}")
+    meta["has_gothic_outfit"] = resolve_outfit_texture(model_json_path, "gothic", "amethyst") is not None
     return meta
 
 
@@ -646,7 +829,7 @@ class Live2DCanvas(QOpenGLWidget):
         self._offset_y = self._default_offset_y
         self._panning = False
         self._pan_start = None
-        self._active = True
+        self._active = False
 
         # Eye/head tracking
         self.cursor_tracking = True
@@ -663,16 +846,38 @@ class Live2DCanvas(QOpenGLWidget):
         self._lip_start_ts = 0.0
         self._lip_value = 0.0
 
-        # Active model cache of valid param IDs & hidden part indices
+        # Active model cache of valid param IDs & part visibility overrides
         self._param_ids: set[str] = set()
+        self._part_index_map: dict[str, int] = {}
+        self._user_hidden_parts: set[str] = set()
+        self._part_opacity_overrides: dict[int, float] = {}
         self._hidden_part_indices: list[int] = []
+        self._theme_name: str = "amethyst"
+        self._outfit_mode: str = "original"
+
+        # Procedural animation fallback (for rigs without motions/expressions/blink)
+        self._needs_proc_blink = False
+        self._needs_proc_expressions = False
+        self._needs_proc_motions = False
+        self._proc_start_ts = time.monotonic()
+        self._last_frame_ts = self._proc_start_ts
+        self._blink_start_ts = 0.0
+        self._next_blink_ts = self._proc_start_ts + random.uniform(1.8, 3.5)
+        self._blink_was_double = False
+        self._proc_expr_name: str | None = None
+        self._proc_expr_until = 0.0
+        self._proc_expr_cur: dict[str, float] = {}
+        self._proc_pose_cur: dict[str, float] = {}
+        self._proc_gesture: str | None = None
+        self._proc_gesture_start = 0.0
+        self._proc_gesture_dur = 1.0
+        self._proc_gesture_dir = 1.0
 
         self.setMinimumSize(210, 380)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._render_timer = QTimer(self)
         self._render_timer.timeout.connect(self._on_tick)
-        self._render_timer.start(16)  # ~60 FPS
 
     # ---------------- properties / state ----------------
     @property
@@ -692,8 +897,58 @@ class Live2DCanvas(QOpenGLWidget):
     def set_aura_pulse(self, level: float) -> None:
         self._aura_target = max(0.0, min(1.0, float(level)))
 
+    def set_theme(self, theme: str) -> None:
+        key = (theme or "amethyst").strip().lower()
+        changed = key != self._theme_name
+        self._theme_name = key
+        self._backdrop.set_theme(key)
+        if (
+            changed
+            and self._outfit_mode == "gothic"
+            and self._gl_initialized
+            and self._model_path
+            and self._meta.get("has_gothic_outfit")
+        ):
+            self.load_model(self._model_path)
+        else:
+            self.update()
+
+    def set_outfit_mode(self, mode: str, reload_if_loaded: bool = True) -> None:
+        norm = "gothic" if str(mode).strip().lower() == "gothic" else "original"
+        changed = norm != self._outfit_mode
+        self._outfit_mode = norm
+        if changed and reload_if_loaded and self._gl_initialized and self._model_path:
+            self.load_model(self._model_path)
+
     def set_backdrop_enabled(self, enabled: bool) -> None:
         self._backdrop_enabled = bool(enabled)
+
+    def _sync_part_overrides(self) -> None:
+        hidden = set(self._meta.get("hidden_parts") or []) | self._user_hidden_parts
+        overrides: dict[int, float] = {}
+        for item in self._meta.get("toggleable_parts") or []:
+            pid = item.get("part_id")
+            if pid in self._part_index_map:
+                overrides[self._part_index_map[pid]] = 0.0 if pid in hidden else 1.0
+        for pid in hidden:
+            if pid in self._part_index_map:
+                overrides[self._part_index_map[pid]] = 0.0
+        self._part_opacity_overrides = overrides
+        self._hidden_part_indices = [idx for idx, op in overrides.items() if op == 0.0]
+
+    def set_hidden_parts(self, part_ids) -> None:
+        self._user_hidden_parts = {str(p) for p in (part_ids or [])}
+        self._sync_part_overrides()
+        self.update()
+
+    def set_part_visible(self, part_id: str, visible: bool) -> None:
+        pid = str(part_id)
+        if visible:
+            self._user_hidden_parts.discard(pid)
+        else:
+            self._user_hidden_parts.add(pid)
+        self._sync_part_overrides()
+        self.update()
 
     def set_cursor_tracking(self, enabled: bool) -> None:
         self.cursor_tracking = bool(enabled)
@@ -765,7 +1020,18 @@ class Live2DCanvas(QOpenGLWidget):
         try:
             meta = parse_model_metadata(model_path)
             model = live2d.Model()
-            model.LoadModelJson(model_path, True)
+            tex_override = resolve_outfit_texture(model_path, self._outfit_mode, self._theme_name)
+            if tex_override:
+                tmp_json = _write_temp_outfit_model_json(model_path, tex_override)
+                try:
+                    model.LoadModelJson(tmp_json, True)
+                finally:
+                    try:
+                        os.remove(tmp_json)
+                    except OSError:
+                        pass
+            else:
+                model.LoadModelJson(model_path, True)
             model.SetAutoBlink(True)
             model.SetAutoBreath(True)
             dpr = max(1.0, float(self.devicePixelRatioF()))
@@ -778,14 +1044,15 @@ class Live2DCanvas(QOpenGLWidget):
                 self._param_ids = set(model.GetParamIds())
             except Exception:
                 self._param_ids = set()
-            hidden_names = set(meta.get("hidden_parts") or [])
-            self._hidden_part_indices = []
-            if hidden_names:
+            self._configure_procedural_flags(meta)
+            try:
+                self._part_index_map = {pname: idx for idx, pname in enumerate(model.GetPartIds())}
+            except Exception:
+                self._part_index_map = {}
+            self._sync_part_overrides()
+            for idx, op in self._part_opacity_overrides.items():
                 try:
-                    for idx, pname in enumerate(model.GetPartIds()):
-                        if pname in hidden_names:
-                            self._hidden_part_indices.append(idx)
-                            model.SetPartOpacity(idx, 0.0)
+                    model.SetPartOpacity(idx, op)
                 except Exception:
                     pass
             auto_scale, auto_offset_y = (self.DEFAULT_SCALE, 0.0)
@@ -848,10 +1115,11 @@ class Live2DCanvas(QOpenGLWidget):
             if abs(mid_ndc) <= 0.15 and bot_ndc >= -1.08 and top_ndc <= 1.20:
                 return (self.DEFAULT_SCALE, 0.0)
 
-            target_h = 1.88
+            target_h = 1.92
+            target_bot = -0.98
             span_ndc = top_ndc - bot_ndc
             scale = max(0.35, min(2.5, min(self.DEFAULT_SCALE, target_h / span_ndc)))
-            offset_y = max(-1.5, min(1.5, -0.5 * (min_y + max_y) * (sy_base * scale)))
+            offset_y = max(-1.5, min(1.5, target_bot - min_y * (sy_base * scale)))
             return (scale, offset_y)
         except Exception as e:
             logging.debug(f"Auto framing skipped: {e}")
@@ -871,12 +1139,160 @@ class Live2DCanvas(QOpenGLWidget):
             return
         self.trigger_semantic_motion("idle", force=False, priority_override=live2d.MotionPriority.IDLE)
 
+    def _configure_procedural_flags(self, meta: dict) -> None:
+        self._needs_proc_blink = (not bool(meta.get("eye_blink_ids"))) and bool(
+            self._param_ids & {"ParamEyeLOpen", "ParamEyeROpen"}
+        )
+        self._needs_proc_expressions = not bool(meta.get("expressions"))
+        self._needs_proc_motions = not bool(meta.get("motions"))
+        now = time.monotonic()
+        self._proc_expr_name = None
+        self._proc_expr_until = 0.0
+        self._proc_expr_cur = {}
+        self._proc_pose_cur = {}
+        self._proc_gesture = None
+        self._blink_start_ts = 0.0
+        self._next_blink_ts = now + random.uniform(1.5, 3.0)
+        self._blink_was_double = False
+
+    def _start_procedural_gesture(self, bucket: str) -> None:
+        now = time.monotonic()
+        if bucket == "idle" and self._proc_gesture is not None and (now - self._proc_gesture_start) < self._proc_gesture_dur:
+            return
+        durations = {"head": 1.2, "body": 1.0, "greet": 1.3, "action": 1.4, "idle": 1.5}
+        self._proc_gesture = bucket
+        self._proc_gesture_start = now
+        self._proc_gesture_dur = durations.get(bucket, 1.0)
+        self._proc_gesture_dir = random.choice((-1.0, 1.0))
+
+    def available_expressions(self) -> list[str]:
+        exprs = self._meta.get("expressions") or []
+        if exprs:
+            return list(exprs)
+        if self._needs_proc_expressions:
+            return list(_PROCEDURAL_EXPRESSION_NAMES)
+        return []
+
+    def _apply_procedural_pre_update(self, now: float, dt: float) -> None:
+        if self._model is None:
+            return
+        t = now - self._proc_start_ts
+
+        # Smooth idle sway & gestures saved BEFORE Update(dt) so Drag(), Breath(),
+        # and Physics() run once per frame with zero 60 Hz double-physics jitter.
+        if self._needs_proc_motions:
+            angle_x = 2.4 * math.sin(t * 0.45)
+            angle_y = 1.8 * math.sin(t * 0.95 + 0.4)
+            angle_z = 4.5 * math.sin(t * 0.65 + 0.6) + 2.0 * math.sin(t * 0.28)
+            body_x = 1.8 * math.sin(t * 0.50)
+            body_y = 1.2 * math.sin(t * 0.95)
+            body_z = 2.6 * math.sin(t * 0.75) + 1.1 * math.sin(t * 0.33)
+            tail = 0.25 * math.sin(t * 1.40)
+
+            if self._proc_gesture is not None:
+                p = (now - self._proc_gesture_start) / max(0.05, self._proc_gesture_dur)
+                if p >= 1.0:
+                    self._proc_gesture = None
+                else:
+                    env = math.sin(math.pi * p)
+                    g = self._proc_gesture
+                    if g == "head":
+                        angle_z += 9.0 * env * math.sin(p * math.pi * 2.0)
+                        angle_y += 6.0 * env * math.sin(p * math.pi * 2.0)
+                        body_z += 3.5 * env
+                    elif g == "body":
+                        angle_y -= 8.0 * env
+                        body_y += 3.0 * env
+                        body_z += 3.0 * env * math.sin(p * math.pi * 2.0)
+                    elif g == "greet":
+                        angle_y -= 11.0 * env
+                        body_y -= 3.5 * env
+                        angle_z += 6.0 * env
+                    elif g == "action":
+                        angle_z += 10.0 * env * math.sin(p * math.pi * 2.0)
+                        body_z += 4.5 * env * math.sin(p * math.pi * 2.0)
+                        angle_y += 5.0 * env * math.sin(p * math.pi)
+                    elif g == "idle":
+                        angle_z += 7.0 * env * self._proc_gesture_dir
+                        body_z += 2.5 * env * self._proc_gesture_dir
+
+            pose_alpha = min(1.0, dt * 7.5)
+            for pid, target in (
+                ("ParamAngleX", angle_x),
+                ("ParamAngleY", angle_y),
+                ("ParamAngleZ", angle_z),
+                ("ParamBodyAngleX", body_x),
+                ("ParamBodyAngleY", body_y),
+                ("ParamBodyAngleZ", body_z),
+                ("ParamSIPO", tail),
+            ):
+                if pid in self._param_ids:
+                    cur = self._proc_pose_cur.get(pid, 0.0)
+                    cur += (target - cur) * pose_alpha
+                    self._proc_pose_cur[pid] = cur
+                    self._model.SetSaveParamById(pid, cur, 1.0)
+
+        # Procedural expressions (always write saved value so reset decays cleanly to 0.0)
+        expr_eye_l = 1.0
+        expr_eye_r = 1.0
+        if self._needs_proc_expressions:
+            if self._proc_expr_name and self._proc_expr_until > 0.0 and now >= self._proc_expr_until:
+                self._proc_expr_name = None
+                self._proc_expr_until = 0.0
+                self._expr_index = -1
+            preset = _PROCEDURAL_EXPRESSIONS.get(self._proc_expr_name) if self._proc_expr_name else None
+            alpha = min(1.0, dt * 8.0)
+            for pid in _PROCEDURAL_EXPR_PARAM_IDS:
+                default_val = 1.0 if pid in ("ParamEyeLOpen", "ParamEyeROpen") else 0.0
+                target = preset.get(pid, default_val) if preset else default_val
+                cur = self._proc_expr_cur.get(pid, default_val)
+                cur += (target - cur) * alpha
+                self._proc_expr_cur[pid] = cur
+                if pid not in ("ParamEyeLOpen", "ParamEyeROpen") and pid in self._param_ids:
+                    self._model.SetSaveParamById(pid, cur, 1.0)
+            expr_eye_l = self._proc_expr_cur.get("ParamEyeLOpen", 1.0)
+            expr_eye_r = self._proc_expr_cur.get("ParamEyeROpen", 1.0)
+
+        # Procedural blinking (combined with procedural expression eye-open values)
+        if self._needs_proc_blink or self._needs_proc_expressions:
+            blink_open = 1.0
+            if self._needs_proc_blink:
+                if now >= self._next_blink_ts:
+                    self._blink_start_ts = now
+                    if not self._blink_was_double and random.random() < 0.22:
+                        self._next_blink_ts = now + 0.24
+                        self._blink_was_double = True
+                    else:
+                        self._next_blink_ts = now + random.uniform(2.4, 5.2)
+                        self._blink_was_double = False
+                if self._blink_start_ts > 0.0:
+                    el = now - self._blink_start_ts
+                    if el < 0.06:
+                        blink_open = 0.5 * (1.0 + math.cos(math.pi * (el / 0.06)))
+                    elif el < 0.08:
+                        blink_open = 0.0
+                    elif el < 0.16:
+                        blink_open = 0.5 * (1.0 - math.cos(math.pi * ((el - 0.08) / 0.08)))
+                    else:
+                        self._blink_start_ts = 0.0
+                        blink_open = 1.0
+
+            eye_l = min(expr_eye_l, blink_open)
+            eye_r = min(expr_eye_r, blink_open)
+            if "ParamEyeLOpen" in self._param_ids:
+                self._model.SetSaveParamById("ParamEyeLOpen", eye_l, 1.0)
+            if "ParamEyeROpen" in self._param_ids:
+                self._model.SetSaveParamById("ParamEyeROpen", eye_r, 1.0)
+
     # ---------------- expressions & motions ----------------
     def trigger_semantic_motion(self, bucket: str, force: bool = True, priority_override: int | None = None) -> bool:
         """Play a motion matching a semantic intent ('idle', 'head', 'body', 'greet', 'action')
         across models with standard, lowercase, or empty-string motion group names."""
         if self._model is None or not _LIVE2D_AVAILABLE:
             return False
+        if self._needs_proc_motions:
+            self._start_procedural_gesture(bucket)
+            return True
         lookup = self._meta.get("motion_lookup") or {}
         candidates = lookup.get(bucket) or []
         if not candidates:
@@ -915,6 +1331,18 @@ class Live2DCanvas(QOpenGLWidget):
     def set_expression(self, name: str | None, fadeout_ms: float = -1.0) -> bool:
         if self._model is None:
             return False
+        if self._needs_proc_expressions:
+            if not name:
+                self._proc_expr_name = None
+                self._proc_expr_until = 0.0
+                self._expr_index = -1
+                return True
+            if name not in _PROCEDURAL_EXPRESSIONS:
+                return False
+            self._proc_expr_name = name
+            self._proc_expr_until = (time.monotonic() + fadeout_ms / 1000.0) if fadeout_ms > 0 else 0.0
+            self._expr_index = _PROCEDURAL_EXPRESSION_NAMES.index(name)
+            return True
         try:
             if not name:
                 self._model.ResetExpressions()
@@ -933,13 +1361,18 @@ class Live2DCanvas(QOpenGLWidget):
     def set_random_expression(self, fadeout_ms: float = -1.0) -> str | None:
         if self._model is None:
             return None
+        if self._needs_proc_expressions:
+            choices = [n for n in _PROCEDURAL_EXPRESSION_NAMES if n != self._proc_expr_name] or list(_PROCEDURAL_EXPRESSION_NAMES)
+            choice = random.choice(choices)
+            self.set_expression(choice, fadeout_ms=fadeout_ms)
+            return choice
         try:
             return self._model.SetRandomExpression(fadeout_ms)
         except Exception:
             return None
 
     def cycle_expression(self) -> str | None:
-        exprs = self._meta.get("expressions") or []
+        exprs = self.available_expressions()
         if not exprs or self._model is None:
             return None
         self._expr_index += 1
@@ -952,6 +1385,8 @@ class Live2DCanvas(QOpenGLWidget):
         return name
 
     def reset_expression(self) -> None:
+        self._proc_expr_name = None
+        self._proc_expr_until = 0.0
         if self._model is None:
             return
         try:
@@ -991,8 +1426,9 @@ class Live2DCanvas(QOpenGLWidget):
             return
         try:
             if not _live2d_initialized:
-                live2d.init()
                 live2d.enableLog(False)
+                with _suppress_c_output(stdout=True, stderr=True):
+                    live2d.init()
                 _live2d_initialized = True
             # Qt6 may recreate the QOpenGLWidget context on layout/reparent/hide-show.
             # Release any stale shader/texture backend bound to a previous context first.
@@ -1008,7 +1444,8 @@ class Live2DCanvas(QOpenGLWidget):
                     self._model = None
                 live2d.glRelease()
                 _live2d_gl_ready = False
-            live2d.glInit()
+            with _suppress_c_output(stdout=True, stderr=True):
+                live2d.glInit()
             _live2d_gl_ready = True
             self._backdrop_ready = self._backdrop.init_gl()
             self._gl_initialized = True
@@ -1122,21 +1559,26 @@ class Live2DCanvas(QOpenGLWidget):
             return
 
         try:
+            now = time.monotonic()
+            dt = max(0.001, min(0.05, now - self._last_frame_ts))
+            self._last_frame_ts = now
+
             # Keep an idle motion running smoothly when no active motion plays
-            if self._model.IsMotionFinished():
+            if not self._needs_proc_motions and self._model.IsMotionFinished():
                 self._start_idle_motion()
 
-            self._model.Update()
+            self._apply_procedural_pre_update(now, dt)
+            self._model.Update(dt)
 
-            # Apply audio-driven lip-sync AFTER Update() so motions don't overwrite mouth opening.
+            # Apply audio-driven lip-sync AFTER Update() & procedural expressions so audio drives mouth opening.
             lip = self._current_lip_value()
             if lip > 0.005 or self._lip_envelope:
                 for pid in self._meta.get("lip_sync_ids", []):
                     if not self._param_ids or pid in self._param_ids:
                         self._model.SetParamById(pid, lip, 1.0)
 
-            for pidx in self._hidden_part_indices:
-                self._model.SetPartOpacity(pidx, 0.0)
+            for pidx, opacity in self._part_opacity_overrides.items():
+                self._model.SetPartOpacity(pidx, opacity)
 
             self._model.Draw()
         except Exception as e:
@@ -1244,18 +1686,18 @@ class Live2DCanvas(QOpenGLWidget):
 # ------------------------------------------------------------
 class Live2DCharacterStage(QFrame):
     """Expandable hero companion stage hosting Live2DCanvas (.model3.json rigs),
-    atmospheric backdrop, optional mini input bar, and interactive controls."""
+    atmospheric backdrop, and interactive controls."""
 
     sig_backdrop_toggled = pyqtSignal(bool)
-    sig_quick_send = pyqtSignal(str)
-    sig_quick_mic = pyqtSignal()
-    sig_quick_mute = pyqtSignal()
 
     def __init__(
         self,
         model_path: str | None = None,
         accent: str = "#9370db",
         accent2: str = "#00e5ff",
+        theme: str = "amethyst",
+        hidden_parts: list[str] | None = None,
+        outfit_mode: str = "original",
         eye_tracking: bool = True,
         idle_activities: bool = True,
         lip_sync: bool = True,
@@ -1272,10 +1714,14 @@ class Live2DCharacterStage(QFrame):
 
         self._accent = accent
         self._accent2 = accent2
+        self._theme = (theme or "amethyst").strip().lower()
+        self._hidden_parts = [str(p) for p in (hidden_parts or [])]
+        self._outfit_mode = "gothic" if str(outfit_mode).strip().lower() == "gothic" else "original"
         self._mode = "idle"
         self.idle_activities_enabled = bool(idle_activities)
         self._temp_activity_until = 0.0
         self._backdrop_enabled = bool(backdrop_enabled)
+        self._load_seq = 0
 
         self._build_ui(model_path, eye_tracking, lip_sync, backdrop_enabled)
         self._apply_border_color(accent)
@@ -1322,6 +1768,7 @@ class Live2DCharacterStage(QFrame):
         self.sigil_canvas.set_cursor_tracking(eye_tracking)
         self.sigil_canvas.set_lip_sync_enabled(lip_sync)
         self.sigil_canvas.set_accent_rgb(*_hex_to_rgb_f(self._accent))
+        self.sigil_canvas.set_theme(self._theme)
         self.sigil_canvas.set_backdrop_enabled(backdrop_enabled)
         self.sigil_canvas.sig_interacted.connect(self._on_canvas_interacted)
         self.sigil_canvas.sig_model_loaded.connect(self._on_model_loaded)
@@ -1337,6 +1784,11 @@ class Live2DCharacterStage(QFrame):
         self.canvas = self.sigil_canvas
         cf_lay.addWidget(self.canvas_stack, 1)
 
+        # Eagerly attach the QOpenGLWidget before the main window is shown so
+        # Qt6 uses an OpenGLSurface from startup instead of recreating the
+        # native window when switching from Lunar Sigil to a Live2D model.
+        self._ensure_gl_canvas()
+
         self.fallback_label = QLabel("")
         self.fallback_label.setObjectName("muted")
         self.fallback_label.setWordWrap(True)
@@ -1346,34 +1798,6 @@ class Live2DCharacterStage(QFrame):
         root.addWidget(self.canvas_frame, 1)
 
         self.load_model(model_path or LUNAR_SIGIL_ID)
-
-        # Mini input bar shown beneath Luna when the right Chat panel is collapsed
-        self.mini_input_bar = QFrame()
-        self.mini_input_bar.setObjectName("inputBar")
-        self.mini_input_bar.setFixedHeight(46)
-        mini_lay = QHBoxLayout(self.mini_input_bar)
-        mini_lay.setContentsMargins(14, 5, 6, 5)
-        mini_lay.setSpacing(6)
-        self.mini_entry = QLineEdit()
-        self.mini_entry.setObjectName("chatEntry")
-        self.mini_entry.setPlaceholderText("Ask Luna anything…")
-        self.mini_entry.returnPressed.connect(self._on_mini_send)
-        mini_lay.addWidget(self.mini_entry, 1)
-
-        for text, name, size, tip, slot in (
-            ("🔇", "roundBtnSmall", 32, "Mute Luna", self.sig_quick_mute.emit),
-            ("🎙", "roundBtn", 34, "Speak to Luna", self.sig_quick_mic.emit),
-            ("➤", "roundBtnAccent", 34, "Send message", self._on_mini_send),
-        ):
-            mbtn = QPushButton(text)
-            mbtn.setObjectName(name)
-            mbtn.setFixedSize(size, size)
-            mbtn.setToolTip(tip)
-            mbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-            mbtn.clicked.connect(slot)
-            mini_lay.addWidget(mbtn)
-        self.mini_input_bar.hide()
-        root.addWidget(self.mini_input_bar)
 
         # Control buttons
         controls = QHBoxLayout()
@@ -1428,6 +1852,9 @@ class Live2DCharacterStage(QFrame):
             glc.set_cursor_tracking(self._gl_canvas_kwargs["eye_tracking"])
             glc.set_lip_sync_enabled(self._gl_canvas_kwargs["lip_sync"])
             glc.set_accent_rgb(*_hex_to_rgb_f(self._accent))
+            glc.set_theme(self._theme)
+            glc.set_outfit_mode(self._outfit_mode, reload_if_loaded=False)
+            glc.set_hidden_parts(self._hidden_parts)
             glc.set_backdrop_enabled(self._backdrop_enabled)
             glc.sig_interacted.connect(self._on_canvas_interacted)
             glc.sig_model_loaded.connect(self._on_model_loaded)
@@ -1443,6 +1870,30 @@ class Live2DCharacterStage(QFrame):
         return out
 
     # ---------------- public API ----------------
+    def set_theme(self, theme: str) -> None:
+        self._theme = (theme or "amethyst").strip().lower()
+        for c in self._all_canvases():
+            c.set_theme(self._theme)
+
+    def set_outfit_mode(self, mode: str, reload_if_loaded: bool = True) -> None:
+        self._outfit_mode = "gothic" if str(mode).strip().lower() == "gothic" else "original"
+        if self.gl_canvas is not None:
+            self.gl_canvas.set_outfit_mode(self._outfit_mode, reload_if_loaded=reload_if_loaded)
+
+    def set_hidden_parts(self, part_ids) -> None:
+        self._hidden_parts = [str(p) for p in (part_ids or [])]
+        if self.gl_canvas is not None:
+            self.gl_canvas.set_hidden_parts(self._hidden_parts)
+
+    def set_part_visible(self, part_id: str, visible: bool) -> None:
+        pid = str(part_id)
+        if visible:
+            self._hidden_parts = [p for p in self._hidden_parts if p != pid]
+        elif pid not in self._hidden_parts:
+            self._hidden_parts.append(pid)
+        if self.gl_canvas is not None:
+            self.gl_canvas.set_part_visible(pid, visible)
+
     def set_accent(self, accent: str, accent2: str) -> None:
         self._accent = accent
         self._accent2 = accent2
@@ -1451,16 +1902,6 @@ class Live2DCharacterStage(QFrame):
         if self._mode == "idle":
             self.status_dot.setStyleSheet(f"color: {accent}; font-size: 11px;")
             self._apply_border_color(accent)
-
-    def set_mini_input_visible(self, visible: bool) -> None:
-        self.mini_input_bar.setVisible(bool(visible))
-
-    def _on_mini_send(self) -> None:
-        text = self.mini_entry.text().strip()
-        if not text:
-            return
-        self.mini_entry.clear()
-        self.sig_quick_send.emit(text)
 
     def set_compact(self, compact: bool) -> None:
         """Compatibility helper; stage width now expands flexibly via QSplitter."""
@@ -1496,6 +1937,8 @@ class Live2DCharacterStage(QFrame):
             c.set_backdrop_enabled(enabled)
 
     def load_model(self, model_path: str | None) -> None:
+        self._load_seq += 1
+        seq = self._load_seq
         if not model_path or is_lunar_sigil_path(model_path):
             if self.gl_canvas is not None:
                 self.gl_canvas.set_active(False)
@@ -1513,13 +1956,22 @@ class Live2DCharacterStage(QFrame):
         if glc is None:
             self._on_model_error("live2d-py is not installed for .model3.json rigs.")
             return
+        name = Path(model_path).parent.name
+        self.model_tag.setText(name)
+        self.activity_label.setText(f"✦ Loading {name}…")
         self.sigil_canvas.set_active(False)
         self.fallback_label.hide()
         self.canvas_stack.show()
         glc.set_active(True)
         self.canvas_stack.setCurrentWidget(glc)
         self.canvas = glc
-        glc.load_model(model_path)
+        if self.isVisible():
+            QTimer.singleShot(
+                20,
+                lambda p=model_path, s=seq, c=glc: c.load_model(p) if self._load_seq == s else None,
+            )
+        else:
+            glc.load_model(model_path)
 
     def set_eye_tracking(self, enabled: bool) -> None:
         self._gl_canvas_kwargs["eye_tracking"] = bool(enabled)
@@ -1614,7 +2066,8 @@ class Live2DCharacterStage(QFrame):
     def _pick_expression_if_any(self, index: int, fadeout_ms: float = -1.0) -> None:
         if self.canvas is None:
             return
-        exprs = self.canvas.metadata.get("expressions") or []
+        avail = getattr(self.canvas, "available_expressions", None)
+        exprs = avail() if callable(avail) else (self.canvas.metadata.get("expressions") or [])
         if not exprs:
             return
         self.canvas.set_expression(exprs[index % len(exprs)], fadeout_ms=fadeout_ms)
