@@ -9,3 +9,5 @@ luna.log
 *.pyc
 .env
 .venv/
+dist/
+*.deb
