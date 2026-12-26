@@ -15,12 +15,14 @@ import datetime
 import difflib
 import json
 import logging
+import math
 import os
 import platform
 import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,7 @@ import time
 import uuid
 import wave
 import webbrowser
+import zipfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -84,6 +87,19 @@ try:
     _NUMPY_AVAILABLE = True
 except ImportError:
     _NUMPY_AVAILABLE = False
+
+try:
+    import vosk
+    vosk.SetLogLevel(-1)
+    _VOSK_AVAILABLE = True
+except ImportError:
+    vosk = None
+    _VOSK_AVAILABLE = False
+
+try:
+    import pyaudio
+except ImportError:
+    pyaudio = None
 
 # ------------------------------------------------------------
 # Persistent data (settings / memories / tasks / reminders / chat log)
@@ -155,6 +171,12 @@ _raw_l2d_hidden = _saved_settings.get("live2d_hidden_parts")
 LIVE2D_HIDDEN_PARTS = dict(_raw_l2d_hidden) if isinstance(_raw_l2d_hidden, dict) else {}
 _raw_l2d_outfits = _saved_settings.get("live2d_outfits")
 LIVE2D_OUTFITS = dict(_raw_l2d_outfits) if isinstance(_raw_l2d_outfits, dict) else {}
+WAKE_WORD_ENABLED = bool(_saved_settings.get("wake_word_enabled", True))
+WAKE_WORD = str(_saved_settings.get("wake_word") or "hey luna").strip().lower()
+VOICE_IDLE_TIMEOUT = int(_saved_settings.get("voice_idle_timeout", 20))
+VOSK_MODEL_NAME = "vosk-model-small-en-us-0.15"
+VOSK_MODEL_DIR = os.path.join("models", VOSK_MODEL_NAME)
+VOSK_MODEL_URL = f"https://alphacephei.com/vosk/models/{VOSK_MODEL_NAME}.zip"
 NAV_COLLAPSED = bool(_saved_settings.get("nav_collapsed", False))
 CHAT_COLLAPSED = bool(_saved_settings.get("chat_collapsed", False))
 CHAT_WIDTH = max(360, min(900, int(_saved_settings.get("chat_width", 480))))
@@ -229,6 +251,7 @@ def apply_settings(new_values: dict) -> None:
     """Persists Settings-page edits and updates the live in-memory config."""
     global GEMINI_API_KEY, WEATHER_API_KEY, HOME_CITY, USER_NAME, THEME_NAME, PIPER_VOICE_NAME
     global LIVE2D_MODEL_PATH, LIVE2D_EYE_TRACKING, LIVE2D_IDLE_ACTIVITIES, LIVE2D_LIP_SYNC, LIVE2D_VISIBLE, LIVE2D_BACKDROP, LIVE2D_COMPACT, LIVE2D_HIDDEN_PARTS, LIVE2D_OUTFITS
+    global WAKE_WORD_ENABLED, WAKE_WORD, VOICE_IDLE_TIMEOUT
     global NAV_COLLAPSED, CHAT_COLLAPSED, CHAT_WIDTH
     for key, value in new_values.items():
         if key == "gemini_api_key":
@@ -261,6 +284,12 @@ def apply_settings(new_values: dict) -> None:
             LIVE2D_HIDDEN_PARTS = dict(value) if isinstance(value, dict) else {}
         elif key == "live2d_outfits":
             LIVE2D_OUTFITS = dict(value) if isinstance(value, dict) else {}
+        elif key == "wake_word_enabled":
+            WAKE_WORD_ENABLED = bool(value)
+        elif key == "wake_word":
+            WAKE_WORD = str(value).strip().lower() or "hey luna"
+        elif key == "voice_idle_timeout":
+            VOICE_IDLE_TIMEOUT = max(0, int(value))
         elif key == "nav_collapsed":
             NAV_COLLAPSED = bool(value)
         elif key == "chat_collapsed":
@@ -387,6 +416,7 @@ if not _AUDIO_PLAYERS:
 # Shared state
 # ------------------------------------------------------------
 speech_done_event = threading.Event()
+speech_done_event.set()
 _stop_speech_flag = threading.Event()
 _pending_system_action = None
 _app_running = True
@@ -785,6 +815,7 @@ class LunaApp(QMainWindow):
     sig_face = pyqtSignal(str)
     sig_voice_btn = pyqtSignal(bool)
     sig_voice_status = pyqtSignal(str)
+    sig_wake_status = pyqtSignal(str)
     sig_lip_sync = pyqtSignal(object, int)
     sig_live2d_greet = pyqtSignal(str)
     sig_live2d_model_ready = pyqtSignal(str)
@@ -809,6 +840,7 @@ class LunaApp(QMainWindow):
         self.quote_index = 0
         self.start_time = time.time()
         self.voice_listen_active = False
+        self.wake_word_enabled = WAKE_WORD_ENABLED
         self._system_color = None
         self._closed = False
 
@@ -823,6 +855,7 @@ class LunaApp(QMainWindow):
         self.sig_face.connect(self._on_face)
         self.sig_voice_btn.connect(self._on_voice_btn)
         self.sig_voice_status.connect(self._on_voice_status)
+        self.sig_wake_status.connect(self._on_wake_status)
         self.sig_lip_sync.connect(self._on_lip_sync)
         self.sig_live2d_greet.connect(self._on_live2d_greet)
         self.sig_live2d_model_ready.connect(self._on_live2d_model_ready)
@@ -836,6 +869,8 @@ class LunaApp(QMainWindow):
         self._tick_timer = QTimer(self)
         self._tick_timer.timeout.connect(self._tick_system_info)
         self._tick_timer.start(1000)
+        if self.wake_word_enabled:
+            QTimer.singleShot(800, self._maybe_start_wake_word)
 
     # ---------------- thread-safe API used by the backend ----------------
     def _emit(self, signal_name, *args):
@@ -865,6 +900,9 @@ class LunaApp(QMainWindow):
 
     def set_voice_chat_active(self, active):
         self._emit("sig_voice_btn", active)
+
+    def set_wake_status(self, text):
+        self._emit("sig_wake_status", text)
 
     def start_lip_sync(self, envelope, fps=30):
         self._emit("sig_lip_sync", envelope, fps)
@@ -903,6 +941,10 @@ class LunaApp(QMainWindow):
 
     def _on_voice_status(self, text):
         self.voice_status_label.setText(text)
+
+    def _on_wake_status(self, text):
+        if hasattr(self, "wake_status_label"):
+            self.wake_status_label.setText(text)
 
     def _on_lip_sync(self, envelope, fps):
         if not hasattr(self, "live2d_stage"):
@@ -1487,7 +1529,7 @@ class LunaApp(QMainWindow):
         threading.Thread(target=process_command, args=(text.lower(),), daemon=True).start()
 
     def _handle_mic(self):
-        if _mic_lock.locked():
+        if _listen_busy_lock.locked():
             return
         threading.Thread(target=self._mic_worker, daemon=True).start()
 
@@ -1532,8 +1574,94 @@ class LunaApp(QMainWindow):
             "Voice ready ✓" if _PIPER_READY else "Voice not ready — apply to download.", "tiny",
         )
         box.addWidget(self.voice_status_label)
+
+        wake_box = self._settings_section(lay, "Wake Word (Offline)")
+        wake_box.addWidget(self._label(
+            "Runs locally with Vosk (no cloud audio while waiting). Say the wake phrase alone or followed by a command.",
+            "muted", wrap=True,
+        ))
+        self.cb_wake_word = QCheckBox("Enable Wake Word")
+        self.cb_wake_word.setChecked(WAKE_WORD_ENABLED)
+        self.cb_wake_word.toggled.connect(self._on_wake_word_toggled)
+        wake_box.addWidget(self.cb_wake_word)
+
+        self.wake_word_entry = QLineEdit(WAKE_WORD)
+        self.wake_word_entry.setPlaceholderText("hey luna")
+        self.wake_word_entry.returnPressed.connect(self._save_wake_word)
+        wake_box.addLayout(self._form_row("Wake Phrase", self.wake_word_entry, label_width=96))
+
+        self.voice_timeout_menu = QComboBox()
+        timeout_options = [
+            ("15 seconds", 15),
+            ("20 seconds", 20),
+            ("30 seconds", 30),
+            ("60 seconds", 60),
+            ("Off (manual)", 0),
+        ]
+        for label, secs in timeout_options:
+            self.voice_timeout_menu.addItem(label, secs)
+        cur_idx = next((i for i, (_l, s) in enumerate(timeout_options) if s == VOICE_IDLE_TIMEOUT), 1)
+        self.voice_timeout_menu.setCurrentIndex(cur_idx)
+        self.voice_timeout_menu.currentIndexChanged.connect(self._on_voice_timeout_changed)
+        wake_box.addLayout(self._form_row("Auto-sleep", self.voice_timeout_menu, label_width=96))
+
+        wake_btns = QHBoxLayout()
+        save_wake_btn = QPushButton("Save Wake Phrase")
+        save_wake_btn.setObjectName("primary")
+        save_wake_btn.clicked.connect(self._save_wake_word)
+        wake_btns.addWidget(save_wake_btn)
+        wake_btns.addStretch(1)
+        wake_box.addLayout(wake_btns)
+
+        if not _VOSK_AVAILABLE:
+            wake_initial = "Vosk not installed — run: pip install vosk"
+        elif self.wake_word_enabled:
+            wake_initial = f"Starting listener for '{WAKE_WORD}'…"
+        else:
+            wake_initial = "Wake word off"
+        self.wake_status_label = self._label(wake_initial, "tiny", wrap=True)
+        wake_box.addWidget(self.wake_status_label)
+
         lay.addStretch(1)
         return page
+
+    def _maybe_start_wake_word(self):
+        if not self.wake_word_enabled or self._closed:
+            return
+        if not _VOSK_AVAILABLE or pyaudio is None:
+            self.set_wake_status("Vosk or PyAudio unavailable.")
+            return
+        with _wake_thread_lock:
+            if _wake_thread_running:
+                return
+        threading.Thread(target=wake_word_loop, daemon=True).start()
+
+    def _on_wake_word_toggled(self, checked: bool):
+        self.wake_word_enabled = bool(checked)
+        apply_settings({"wake_word_enabled": self.wake_word_enabled})
+        if self.wake_word_enabled:
+            if not _listen_busy_lock.locked():
+                _wake_yield_event.clear()
+            self.set_wake_status(f"Starting listener for '{WAKE_WORD}'…")
+            self._maybe_start_wake_word()
+        else:
+            self.set_wake_status("Wake word off")
+
+    def _on_voice_timeout_changed(self, index: int):
+        if index < 0:
+            return
+        secs = self.voice_timeout_menu.itemData(index)
+        if secs is not None:
+            apply_settings({"voice_idle_timeout": int(secs)})
+
+    def _save_wake_word(self):
+        phrase = self.wake_word_entry.text().strip().lower() or "hey luna"
+        self.wake_word_entry.setText(phrase)
+        apply_settings({"wake_word": phrase})
+        if self.wake_word_enabled:
+            self.set_wake_status(f"Listening for '{WAKE_WORD}' ✓")
+        else:
+            self.set_wake_status(f"Saved phrase '{WAKE_WORD}' (wake word off)")
 
     def _apply_voice(self):
         chosen = self.voice_menu.currentText()
@@ -2239,6 +2367,8 @@ class LunaApp(QMainWindow):
         _stop_speech_flag.set()
         speech_done_event.set()
         self.voice_listen_active = False
+        self.wake_word_enabled = False
+        _wake_yield_event.set()
         if hasattr(self, "live2d_stage"):
             self.live2d_stage.shutdown()
         logging.info("Luna window closed cleanly.")
@@ -2345,10 +2475,274 @@ def speak(text: str, log_to_chat: bool | None = None):
 
 
 _mic_lock = threading.Lock()
+_listen_busy_lock = threading.Lock()
+_voice_loop_lock = threading.Lock()
+_wake_yield_event = threading.Event()
+_wake_thread_lock = threading.Lock()
+_wake_thread_running = False
+_vosk_model = None
+_vosk_model_lock = threading.Lock()
+
+
+def _ensure_vosk_model(status_cb=None):
+    global _vosk_model
+    if not _VOSK_AVAILABLE:
+        return None
+    with _vosk_model_lock:
+        if _vosk_model is not None:
+            return _vosk_model
+        if not os.path.isdir(VOSK_MODEL_DIR):
+            try:
+                if status_cb:
+                    status_cb("Downloading offline wake model (~40 MB)…")
+                os.makedirs("models", exist_ok=True)
+                resp = requests.get(VOSK_MODEL_URL, stream=True, timeout=120)
+                resp.raise_for_status()
+                fd, zpath = tempfile.mkstemp(suffix=".zip")
+                os.close(fd)
+                try:
+                    with open(zpath, "wb") as f:
+                        for chunk in resp.iter_content(chunk_size=1 << 16):
+                            if chunk:
+                                f.write(chunk)
+                    with zipfile.ZipFile(zpath, "r") as zf:
+                        zf.extractall("models")
+                finally:
+                    if os.path.exists(zpath):
+                        os.remove(zpath)
+            except Exception as e:
+                logging.error(f"Failed downloading Vosk model: {e}")
+                if status_cb:
+                    status_cb("Failed to download wake model — check connection.")
+                return None
+        try:
+            with _suppress_c_output(stdout=True, stderr=True):
+                _vosk_model = vosk.Model(VOSK_MODEL_DIR)
+            return _vosk_model
+        except Exception as e:
+            logging.error(f"Failed loading Vosk model: {e}")
+            if status_cb:
+                status_cb("Failed to load offline wake model.")
+            return None
+
+
+def _expand_wake_phrases(wake_phrase: str) -> list[str]:
+    phrases: list[str] = []
+
+    def _add(p: str) -> None:
+        if p and p not in phrases:
+            phrases.append(p)
+
+    for raw in str(wake_phrase or "hey luna").split(","):
+        cand = _normalize_speech_text(raw)
+        if not cand:
+            continue
+        _add(cand)
+        parts = cand.split()
+        if len(parts) >= 2 and parts[0] in ("hey", "hi", "ok", "okay", "hello"):
+            tail = " ".join(parts[1:])
+            for greet in ("hey", "hi", "ok", "okay", "hello"):
+                _add(f"{greet} {tail}")
+            _add(tail)
+    for base in list(phrases):
+        if re.search(r"\bluna\b", base):
+            _add(re.sub(r"\bluna\b", "lunar", base))
+    return phrases
+
+
+def _build_wake_grammar(wake_phrase: str) -> tuple[str, list[str]]:
+    triggers = _expand_wake_phrases(wake_phrase)
+    distractors = [
+        "hey", "hello", "hi", "okay", "yes", "no", "what", "the", "you",
+        "time", "joke", "good", "morning", "[unk]",
+    ]
+    grammar: list[str] = []
+    for tok in triggers + distractors:
+        if tok not in grammar:
+            grammar.append(tok)
+    return json.dumps(grammar), triggers
+
+
+def _match_wake_word(transcript: str, wake_phrase: str, trigger_phrases: list[str] | None = None) -> tuple[bool, str]:
+    cleaned = re.sub(r"\[unk\]", " ", str(transcript or ""), flags=re.IGNORECASE)
+    norm = _normalize_speech_text(cleaned)
+    if not norm:
+        return (False, "")
+    candidates = trigger_phrases if trigger_phrases is not None else _expand_wake_phrases(wake_phrase)
+    for cand in candidates:
+        m = re.search(rf"(?:^|\s){re.escape(cand)}(?:\s+(.*)|$)", norm)
+        if m:
+            return (True, (m.group(1) or "").strip())
+    return (False, "")
+
+
+def _play_wake_chime() -> None:
+    if not _AUDIO_PLAYERS:
+        return
+    wav_path = None
+    try:
+        sr_hz = 16000
+        samples: list[int] = []
+        for freq, dur in ((660.0, 0.065), (880.0, 0.075)):
+            n = int(sr_hz * dur)
+            for i in range(n):
+                t = i / sr_hz
+                env = math.sin(math.pi * (i / max(1, n - 1))) ** 0.7
+                val = int(7500 * env * math.sin(2.0 * math.pi * freq * t))
+                samples.append(max(-32767, min(32767, val)))
+        fd, wav_path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr_hz)
+            wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+        player = _AUDIO_PLAYERS[0]
+        cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", wav_path] if player == "ffplay" else [player, wav_path]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+    except Exception:
+        pass
+    finally:
+        if wav_path and os.path.exists(wav_path):
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
+
+
+def wake_word_loop():
+    """Offline continuous wake-word listener using Vosk."""
+    global _wake_thread_running
+    with _wake_thread_lock:
+        if _wake_thread_running:
+            return
+        _wake_thread_running = True
+
+    try:
+        model = _ensure_vosk_model(status_cb=(app.set_wake_status if app else None))
+        if model is None:
+            return
+
+        while _app_running and app and app.wake_word_enabled:
+            if (
+                _wake_yield_event.is_set()
+                or app.voice_listen_active
+                or not speech_done_event.is_set()
+                or (time.monotonic() - _last_speech_end_time) < 0.7
+            ):
+                time.sleep(0.15)
+                continue
+
+            if not _mic_lock.acquire(timeout=0.2):
+                continue
+
+            pa = None
+            stream = None
+            triggered = False
+            matched_text = ""
+            active_phrase = WAKE_WORD
+            grammar_json, trigger_phrases = _build_wake_grammar(active_phrase)
+            try:
+                with _suppress_c_output(stderr=True):
+                    pa = pyaudio.PyAudio()
+                    rate = 16000
+                    frames = max(1024, rate // 10)
+                    try:
+                        stream = pa.open(
+                            format=pyaudio.paInt16,
+                            channels=1,
+                            rate=rate,
+                            input=True,
+                            frames_per_buffer=frames,
+                        )
+                    except OSError:
+                        dev_info = pa.get_default_input_device_info()
+                        rate = int(dev_info.get("defaultSampleRate", 44100))
+                        frames = max(1024, rate // 10)
+                        stream = pa.open(
+                            format=pyaudio.paInt16,
+                            channels=1,
+                            rate=rate,
+                            input=True,
+                            frames_per_buffer=frames,
+                        )
+
+                try:
+                    rec = vosk.KaldiRecognizer(model, rate, grammar_json)
+                except (TypeError, ValueError):
+                    rec = vosk.KaldiRecognizer(model, rate)
+                logging.info(f"Wake word listener active (rate={rate}, phrase={active_phrase!r})")
+                app.set_wake_status(f"Listening for '{active_phrase}' ✓")
+
+                while (
+                    _app_running
+                    and app
+                    and app.wake_word_enabled
+                    and not _wake_yield_event.is_set()
+                    and not app.voice_listen_active
+                    and speech_done_event.is_set()
+                    and WAKE_WORD == active_phrase
+                ):
+                    data = stream.read(frames, exception_on_overflow=False)
+                    if rec.AcceptWaveform(data):
+                        text = json.loads(rec.Result()).get("text", "")
+                        matched, _rem = _match_wake_word(text, active_phrase, trigger_phrases)
+                        if matched:
+                            triggered = True
+                            matched_text = text
+                            break
+                    else:
+                        part = json.loads(rec.PartialResult()).get("partial", "")
+                        pm, _prem = _match_wake_word(part, active_phrase, trigger_phrases)
+                        if pm:
+                            triggered = True
+                            matched_text = part
+                            break
+            except Exception as e:
+                logging.error(f"Wake word loop error: {e}")
+                if app:
+                    app.set_wake_status("Wake word mic error — retrying…")
+                time.sleep(1.0)
+            finally:
+                with _suppress_c_output(stderr=True):
+                    if stream is not None:
+                        try:
+                            stream.stop_stream()
+                            stream.close()
+                        except Exception:
+                            pass
+                    if pa is not None:
+                        try:
+                            pa.terminate()
+                        except Exception:
+                            pass
+                _mic_lock.release()
+
+            if triggered and _app_running and app and app.wake_word_enabled:
+                logging.info(f"Wake word triggered ({matched_text!r})")
+                app.voice_listen_active = True
+                app.set_voice_chat_active(True)
+                app.set_mode("listening")
+                app.set_status("✦ Listening ✦")
+                _play_wake_chime()
+                voice_loop(idle_timeout=VOICE_IDLE_TIMEOUT)
+                time.sleep(0.4)
+    finally:
+        with _wake_thread_lock:
+            _wake_thread_running = False
+        if app and not app._closed:
+            app.set_wake_status("Wake word off")
 
 
 def listen(timeout: int = 6, phrase_limit: int = 12, announce_errors: bool = True) -> str:
-    if not _mic_lock.acquire(blocking=False):
+    if not _listen_busy_lock.acquire(blocking=False):
+        return ""
+
+    _wake_yield_event.set()
+    mic_acquired = _mic_lock.acquire(timeout=1.5)
+    if not mic_acquired:
+        _wake_yield_event.clear()
+        _listen_busy_lock.release()
         return ""
 
     audio = None
@@ -2387,6 +2781,8 @@ def listen(timeout: int = 6, phrase_limit: int = 12, announce_errors: bool = Tru
             return ""
     finally:
         _mic_lock.release()
+        _wake_yield_event.clear()
+        _listen_busy_lock.release()
 
     if audio is None:
         return ""
@@ -2422,21 +2818,46 @@ def listen(timeout: int = 6, phrase_limit: int = 12, announce_errors: bool = Tru
         return ""
 
 
-def voice_loop():
-    """Background continuous listening loop, toggled by the Voice Chat quick action."""
-    while app and app.voice_listen_active and _app_running:
-        command = listen(announce_errors=False)
-        if not _app_running or not (app and app.voice_listen_active):
-            break
-        if command:
-            if not process_command(command, from_voice=True):
-                if app:
-                    app.voice_listen_active = False
-                    app.set_voice_chat_active(False)
+def voice_loop(idle_timeout: int | None = None):
+    """Background continuous listening loop, triggered by Voice Chat or wake word."""
+    if not _voice_loop_lock.acquire(blocking=False):
+        return
+    timeout_secs = VOICE_IDLE_TIMEOUT if idle_timeout is None else max(0, int(idle_timeout))
+    last_activity = time.monotonic()
+    if app and app.wake_word_enabled:
+        app.set_wake_status(
+            "Voice Chat active — auto-sleeps on silence" if timeout_secs > 0 else "Voice Chat active"
+        )
+    try:
+        while app and app.voice_listen_active and _app_running:
+            if timeout_secs > 0:
+                remaining = timeout_secs - (time.monotonic() - last_activity)
+                if remaining <= 0:
+                    logging.info("Voice chat auto-sleeping after idle timeout.")
+                    break
+                turn_timeout = min(6, max(1, int(math.ceil(remaining))))
+            else:
+                turn_timeout = 6
+
+            command = listen(timeout=turn_timeout, announce_errors=False)
+            if not _app_running or not (app and app.voice_listen_active):
                 break
-    if app:
-        app.set_mode("idle")
-        app.set_status("✦ Idle ✦")
+            if command:
+                if not process_command(command, from_voice=True):
+                    break
+                last_activity = time.monotonic()
+            elif timeout_secs > 0 and (time.monotonic() - last_activity) >= timeout_secs:
+                logging.info("Voice chat auto-sleeping after idle timeout.")
+                break
+    finally:
+        _voice_loop_lock.release()
+        if app:
+            app.voice_listen_active = False
+            app.set_voice_chat_active(False)
+            app.set_mode("idle")
+            app.set_status("✦ Idle ✦")
+            if app.wake_word_enabled and not app._closed:
+                app.set_wake_status(f"Listening for '{WAKE_WORD}' ✓")
 
 
 # ------------------------------------------------------------
@@ -2984,6 +3405,9 @@ def process_command(command: str, from_voice: bool = False) -> bool:
             tell_online_status()
         elif "play" in command:
             play_video(command)
+        elif any(p in command for p in ("stop listening", "pause listening", "that's all", "thats all")):
+            speak("Okay, just say my name whenever you need me.")
+            return False
         elif any(w in command for w in ["shutdown", "restart", "sleep", "hibernate"]):
             perform_system_action(command)
         elif command.startswith(("open", "search")):
