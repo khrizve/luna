@@ -630,7 +630,7 @@ def build_stylesheet(accent: str, accent2: str) -> str:
     QLineEdit, QPlainTextEdit {{ background: {PANEL_BG2}; border: none; border-radius: 10px; padding: 8px 10px;
         selection-background-color: {accent}; }}
     QLineEdit#chatEntry {{ background: transparent; padding: 0 8px; }}
-    QComboBox {{ background: {PANEL_BG2}; border: none; border-radius: 8px; padding: 6px 12px; min-width: 220px; }}
+    QComboBox {{ background: {PANEL_BG2}; border: none; border-radius: 8px; padding: 6px 12px; min-width: 160px; }}
     QComboBox QAbstractItemView {{ background: {PANEL_BG2}; border: 1px solid {PANEL_BORDER};
         selection-background-color: {accent}; outline: 0; }}
     QCheckBox {{ spacing: 10px; }}
@@ -1755,7 +1755,7 @@ class LunaApp(QMainWindow):
         btn_row.addStretch(1)
         l2d_box.addLayout(btn_row)
 
-        self.cb_l2d_eye = QCheckBox("Eye & Cursor Tracking")
+        self.cb_l2d_eye = QCheckBox("Eye && Cursor Tracking")
         self.cb_l2d_eye.setChecked(LIVE2D_EYE_TRACKING)
         self.cb_l2d_eye.toggled.connect(self._on_live2d_eye_toggled)
         l2d_box.addWidget(self.cb_l2d_eye)
@@ -1780,10 +1780,10 @@ class LunaApp(QMainWindow):
         acc_lay.setContentsMargins(0, 2, 0, 2)
         acc_lay.setSpacing(12)
         acc_caption = self._label("Accessories", "muted")
-        acc_caption.setFixedWidth(140)
+        acc_caption.setFixedWidth(96)
         acc_lay.addWidget(acc_caption)
         self.l2d_accessories_checks_lay = QHBoxLayout()
-        self.l2d_accessories_checks_lay.setSpacing(16)
+        self.l2d_accessories_checks_lay.setSpacing(12)
         acc_lay.addLayout(self.l2d_accessories_checks_lay)
         acc_lay.addStretch(1)
         l2d_box.addWidget(self.l2d_accessories_wrap)
@@ -1795,9 +1795,10 @@ class LunaApp(QMainWindow):
         outfit_lay.setContentsMargins(0, 2, 0, 2)
         outfit_lay.setSpacing(12)
         outfit_caption = self._label("Outfit", "muted")
-        outfit_caption.setFixedWidth(140)
+        outfit_caption.setFixedWidth(96)
         outfit_lay.addWidget(outfit_caption)
-        self.cb_l2d_gothic_outfit = QCheckBox("Gothic Theme Outfit (matches app theme)")
+        self.cb_l2d_gothic_outfit = QCheckBox("Gothic (theme-matched)")
+        self.cb_l2d_gothic_outfit.setToolTip("Recolored gothic outfit that automatically matches the active app theme")
         self.cb_l2d_gothic_outfit.toggled.connect(self._on_live2d_outfit_toggled)
         outfit_lay.addWidget(self.cb_l2d_gothic_outfit)
         outfit_lay.addStretch(1)
