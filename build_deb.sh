@@ -87,6 +87,14 @@ for f in luna_v2.py live2d_stage.py lunar_sigil.py requirements.txt LICENSE READ
     fi
 done
 
+if [[ -d "$REPO_DIR/luna_core" ]]; then
+    cp -a "$REPO_DIR/luna_core" "$APP_DIR/luna_core"
+    find "$APP_DIR/luna_core" -name "__pycache__" -type d -exec rm -rf {} +
+    find "$APP_DIR/luna_core" -name "*.pyc" -delete
+    find "$APP_DIR/luna_core" -type d -exec chmod 0755 {} +
+    find "$APP_DIR/luna_core" -type f -exec chmod 0644 {} +
+fi
+
 if [[ -d "$REPO_DIR/assets" ]]; then
     cp -a "$REPO_DIR/assets" "$APP_DIR/assets"
     find "$APP_DIR/assets" -type d -exec chmod 0755 {} +
@@ -267,6 +275,7 @@ set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "upgrade" ]; then
     rm -rf /opt/luna/__pycache__
+    find /opt/luna/luna_core -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 fi
 
 exit 0
